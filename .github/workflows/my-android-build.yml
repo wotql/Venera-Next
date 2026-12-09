@@ -1,0 +1,700 @@
+name: 我的 Android 优化版免密钥构建
+run-name: 我的 Android 优化版构建 (${{ github.ref_name }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply_optimizations:
+        description: '应用全部性能优化（SAF 缓存/直开/4线程并发 + 封面缩略 + 瀑布流预加载与防抖）'
+        required: true
+        type: boolean
+        default: true
+      coexist:
+        description: '改包名与官方版共存（勾选后可直接安装测试，不覆盖原版）'
+        required: true
+        type: boolean
+        default: true
+
+concurrency:
+  group: my-android-build-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build_android_mobile:
+    name: 构建 Android 手机版优化 Release APK
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 释放构建磁盘空间
+        run: rm -rf /opt/hostedtoolcache
+
+      - name: 应用全部 SAF 与瀑布流性能优化补丁
+        if: ${{ inputs.apply_optimizations }}
+        run: |
+          python3 - <<'EOF'
+          from pathlib import Path
+
+          def replace_once(path_str: str, old: str, new: str) -> None:
+              p = Path(path_str)
+              text = p.read_text(encoding="utf-8")
+              assert old in text, f"Target snippet not found in {path_str}"
+              assert text.count(old) == 1, f"Target snippet matched multiple times in {path_str}"
+              p.write_text(text.replace(old, new, 1), encoding="utf-8")
+              print(f"[OK] Patched {path_str}")
+
+          # 1. 调大 SAF 目录索引缓存（5秒/32目录 -> 60秒/256目录/65536条目）
+          replace_once(
+              "packages/venera_saf/android/src/main/kotlin/com/cyrilpeng/venera_saf/SafDirectoryIndexCache.kt",
+              """    private val ttlMillis: Long = 5_000,
+              private val maxDirectories: Int = 32,
+              private val maxEntries: Int = 16_384,""",
+              """    private val ttlMillis: Long = 60_000,
+              private val maxDirectories: Int = 256,
+              private val maxEntries: Int = 65_536,""",
+          )
+
+          # 2. 优化 SafDocuments.kt：缓存授权与根节点、命中索引时跳过逐层 Binder IPC，失败自动失效回退
+          replace_once(
+              "packages/venera_saf/android/src/main/kotlin/com/cyrilpeng/venera_saf/SafDocuments.kt",
+              """    private val grantLock = Any()
+              private val directoryIndexes = SafDirectoryIndexCache<Node>(nameOf = { it.name })
+              private var indexedGrants = emptySet<Triple<Uri, Boolean, Boolean>>()""",
+              """    private val grantLock = Any()
+              private val directoryIndexes = SafDirectoryIndexCache<Node>(nameOf = { it.name })
+              private var indexedGrants = emptySet<Triple<Uri, Boolean, Boolean>>()
+              private var cachedGrants: List<Grant>? = null
+              private var cachedGrantsAt: Long = 0L
+              private val rootNodes = mutableMapOf<Pair<Uri, String>, Pair<Long, Node>>()
+
+              private fun nowMs(): Long = System.nanoTime() / 1_000_000
+
+              private fun invalidateCaches() {
+                  directoryIndexes.invalidate()
+                  synchronized(grantLock) {
+                      cachedGrants = null
+                      cachedGrantsAt = 0L
+                      rootNodes.clear()
+                  }
+              }""",
+          )
+
+          replace_once(
+              "packages/venera_saf/android/src/main/kotlin/com/cyrilpeng/venera_saf/SafDocuments.kt",
+              """    fun configure(context: Context) {
+                  directoryIndexes.invalidate()
+                  resolver = context.applicationContext.contentResolver
+                  preferences = context.applicationContext.getSharedPreferences("venera_saf_grants", Context.MODE_PRIVATE)
+                  grants()
+              }
+
+              fun persist(uri: Uri, flags: Int) {
+                  if (!DocumentsContract.isTreeUri(uri) || flags == 0) {
+                      throw SafFailure(13, "Directory picker did not return a persistent tree grant")
+                  }
+                  io.takePersistableUriPermission(uri, flags)
+                  directoryIndexes.invalidate()
+              }""",
+              """    fun configure(context: Context) {
+                  invalidateCaches()
+                  resolver = context.applicationContext.contentResolver
+                  preferences = context.applicationContext.getSharedPreferences("venera_saf_grants", Context.MODE_PRIVATE)
+                  grants(fresh = true)
+              }
+
+              fun persist(uri: Uri, flags: Int) {
+                  if (!DocumentsContract.isTreeUri(uri) || flags == 0) {
+                      throw SafFailure(13, "Directory picker did not return a persistent tree grant")
+                  }
+                  io.takePersistableUriPermission(uri, flags)
+                  invalidateCaches()
+              }""",
+          )
+
+          replace_once(
+              "packages/venera_saf/android/src/main/kotlin/com/cyrilpeng/venera_saf/SafDocuments.kt",
+              """    private fun grants(): List<Grant> {
+                  val active = io.persistedUriPermissions.filter {
+                  DocumentsContract.isTreeUri(it.uri) && (it.isReadPermission || it.isWritePermission)
+              }.map { Grant(it.uri, DocumentsContract.getTreeDocumentId(it.uri), it.isReadPermission, it.isWritePermission) }
+                  .distinctBy { Pair(it.uri.authority, it.id) }
+                  synchronized(grantLock) {
+                      val permissions = active.map { Triple(it.uri, it.read, it.write) }.toSet()
+                      if (permissions != indexedGrants) {
+                          directoryIndexes.invalidate()
+                          indexedGrants = permissions
+                      }
+                      val storage = preferences ?: throw SafFailure(5, "Grant registry is unavailable")
+                      val known = storage.getStringSet("known_tree_ids", emptySet())!!.toMutableSet()
+                      if (known.addAll(active.map { it.id })) storage.edit().putStringSet("known_tree_ids", known).apply()
+                  }
+                  return active
+              }""",
+              """    private fun grants(fresh: Boolean = false): List<Grant> {
+                  if (!fresh) {
+                      val now = nowMs()
+                      synchronized(grantLock) {
+                          val cached = cachedGrants
+                          if (cached != null && now - cachedGrantsAt in 0 until 5_000) {
+                              return cached
+                          }
+                      }
+                  }
+                  val active = io.persistedUriPermissions.filter {
+                      DocumentsContract.isTreeUri(it.uri) && (it.isReadPermission || it.isWritePermission)
+                  }.map { Grant(it.uri, DocumentsContract.getTreeDocumentId(it.uri), it.isReadPermission, it.isWritePermission) }
+                      .distinctBy { Pair(it.uri.authority, it.id) }
+                  synchronized(grantLock) {
+                      val permissions = active.map { Triple(it.uri, it.read, it.write) }.toSet()
+                      if (permissions != indexedGrants) {
+                          directoryIndexes.invalidate()
+                          rootNodes.clear()
+                          indexedGrants = permissions
+                      }
+                      cachedGrants = active
+                      cachedGrantsAt = nowMs()
+                      val storage = preferences ?: throw SafFailure(5, "Grant registry is unavailable")
+                      val known = storage.getStringSet("known_tree_ids", emptySet())!!.toMutableSet()
+                      if (known.addAll(active.map { it.id })) storage.edit().putStringSet("known_tree_ids", known).apply()
+                  }
+                  return active
+              }""",
+          )
+
+          replace_once(
+              "packages/venera_saf/android/src/main/kotlin/com/cyrilpeng/venera_saf/SafDocuments.kt",
+              """    private fun grant(path: String): Grant {
+                  validPath(path)
+                  val active = grants()""",
+              """    private fun grant(path: String, fresh: Boolean = false): Grant {
+                  validPath(path)
+                  val active = grants(fresh = fresh)""",
+          )
+
+          replace_once(
+              "packages/venera_saf/android/src/main/kotlin/com/cyrilpeng/venera_saf/SafDocuments.kt",
+              """    private fun resolve(grant: Grant, path: String, useIndex: Boolean = false): Node? {
+                  var current = node(grant, DocumentsContract.buildDocumentUriUsingTree(grant.uri, grant.id))
+                      ?: throw SafFailure(5, "Authorized root is unavailable: ${grant.uri.authority}")
+                  for (name in parts(grant, path)) {
+                      if (!useIndex) {
+                          current = children(grant, current).singleOrNull { it.name == name } ?: return null
+                          continue
+                      }
+                      val names = directoryIndexes.find(indexKey(grant, current))
+                          ?: children(grant, current).associateBy { it.name }
+                      val indexed = names[name]
+                      // Recheck size, flags and existence on the live document. A stale
+                      // URI gets one fresh directory query; unavailable providers fail.
+                      var lookupFailure: Exception? = null
+                      val live = indexed?.let {
+                          try { node(grant, it.uri) } catch (error: Exception) {
+                              lookupFailure = error
+                              null
+                          }
+                      }
+                      current = if (live != null && live.name == name) live else {
+                          directoryIndexes.invalidate()
+                          val failure = lookupFailure
+                          val refreshed = try { children(grant, current).singleOrNull { it.name == name } }
+                              catch (error: Exception) {
+                                  if (failure != null && failure !== error) failure.addSuppressed(error)
+                                  throw (failure ?: error)
+                              }
+                          // A healthy directory can prove the old URI disappeared. If
+                          // it still names the same document, retain its actual failure.
+                          if (failure != null && refreshed?.uri == indexed?.uri) throw failure
+                          refreshed ?: return null
+                      }
+                  }
+                  return current
+              }""",
+              """    private fun rootNode(grant: Grant, useIndex: Boolean): Node {
+                  val key = Pair(grant.uri, grant.id)
+                  if (useIndex) {
+                      val now = nowMs()
+                      synchronized(grantLock) {
+                          val cached = rootNodes[key]
+                          if (cached != null && now - cached.first in 0 until 60_000) {
+                              return cached.second
+                          }
+                      }
+                  }
+                  val live = node(grant, DocumentsContract.buildDocumentUriUsingTree(grant.uri, grant.id))
+                      ?: throw SafFailure(5, "Authorized root is unavailable: ${grant.uri.authority}")
+                  synchronized(grantLock) {
+                      rootNodes[key] = Pair(nowMs(), live)
+                  }
+                  return live
+              }
+
+              private fun resolve(grant: Grant, path: String, useIndex: Boolean = false): Node? {
+                  var current = rootNode(grant, useIndex)
+                  for (name in parts(grant, path)) {
+                      if (!useIndex) {
+                          current = children(grant, current).singleOrNull { it.name == name } ?: return null
+                          continue
+                      }
+                      val cachedNames = directoryIndexes.find(indexKey(grant, current))
+                      val names = cachedNames ?: children(grant, current).associateBy { it.name }
+                      val indexed = names[name]
+                      if (indexed != null) {
+                          current = indexed
+                          continue
+                      }
+                      if (cachedNames == null) return null
+                      invalidateCaches()
+                      current = children(grant, current).singleOrNull { it.name == name } ?: return null
+                  }
+                  return current
+              }""",
+          )
+
+          replace_once(
+              "packages/venera_saf/android/src/main/kotlin/com/cyrilpeng/venera_saf/SafDocuments.kt",
+              """    private inline fun <T> mutation(action: () -> T): T {
+                  directoryIndexes.invalidate()
+                  try { return action() } finally { directoryIndexes.invalidate() }
+              }""",
+              """    private inline fun <T> mutation(action: () -> T): T {
+                  invalidateCaches()
+                  try { return action() } finally { invalidateCaches() }
+              }""",
+          )
+
+          replace_once(
+              "packages/venera_saf/android/src/main/kotlin/com/cyrilpeng/venera_saf/SafDocuments.kt",
+              """                    "list" -> JSONObject().put("entries", JSONArray(children(root, required(root, path, useIndex = true)).map {
+                                  it.json(path + "/" + it.name)
+                              }))""",
+              """                    "list" -> {
+                                  val entries = try {
+                                      children(root, required(root, path, useIndex = true))
+                                  } catch (_: Exception) {
+                                      invalidateCaches()
+                                      val freshRoot = grant(path, fresh = true)
+                                      requireAccess(freshRoot)
+                                      children(freshRoot, required(freshRoot, path, useIndex = false))
+                                  }
+                                  JSONObject().put("entries", JSONArray(entries.map {
+                                      it.json(path + "/" + it.name)
+                                  }))
+                              }""",
+          )
+
+          replace_once(
+              "packages/venera_saf/android/src/main/kotlin/com/cyrilpeng/venera_saf/SafDocuments.kt",
+              """    @JvmStatic fun openDescriptor(pathBytes: ByteArray, mode: Int): ParcelFileDescriptor {
+                  val path = validPath(String(pathBytes, Charsets.UTF_8))
+                  if (mode !in 0..4) throw SafFailure(22, "Invalid file mode")
+                  val root = grant(path)
+                  requireAccess(root, write = mode != 0, read = mode < 3)
+                  val document = if (mode == 0) required(root, path, useIndex = true)
+                      else mutation { create(root, path, false, false) }
+                  if (document.directory) throw SafFailure(21, "Cannot open a directory as a file")
+                  val descriptor = io.openFileDescriptor(document.uri, when (mode) {
+                      0 -> "r"
+                      1 -> "rwt"
+                      2 -> "rw"
+                      3 -> "wt"
+                      else -> "wa"
+                  }) ?: throw SafFailure(5, "Provider did not return a file descriptor")""",
+              """    @JvmStatic fun openDescriptor(pathBytes: ByteArray, mode: Int): ParcelFileDescriptor {
+                  val path = validPath(String(pathBytes, Charsets.UTF_8))
+                  if (mode !in 0..4) throw SafFailure(22, "Invalid file mode")
+                  val descriptor = if (mode == 0) {
+                      try {
+                          val root = grant(path)
+                          requireAccess(root, write = false, read = true)
+                          val document = required(root, path, useIndex = true)
+                          if (document.directory) throw SafFailure(21, "Cannot open a directory as a file")
+                          io.openFileDescriptor(document.uri, "r")
+                              ?: throw SafFailure(5, "Provider did not return a file descriptor")
+                      } catch (_: Exception) {
+                          invalidateCaches()
+                          val freshRoot = grant(path, fresh = true)
+                          requireAccess(freshRoot, write = false, read = true)
+                          val freshDoc = required(freshRoot, path, useIndex = false)
+                          if (freshDoc.directory) throw SafFailure(21, "Cannot open a directory as a file")
+                          io.openFileDescriptor(freshDoc.uri, "r")
+                              ?: throw SafFailure(5, "Provider did not return a file descriptor")
+                      }
+                  } else {
+                      val root = grant(path, fresh = true)
+                      requireAccess(root, write = true, read = mode < 3)
+                      val document = mutation { create(root, path, false, false) }
+                      if (document.directory) throw SafFailure(21, "Cannot open a directory as a file")
+                      io.openFileDescriptor(document.uri, when (mode) {
+                          1 -> "rwt"
+                          2 -> "rw"
+                          3 -> "wt"
+                          else -> "wa"
+                      }) ?: throw SafFailure(5, "Provider did not return a file descriptor")
+                  }""",
+          )
+
+          # 3. SAF Worker 改为 4 Isolate 并发池 + 512KB 读取块
+          replace_once(
+              "packages/venera_saf/lib/src/worker.dart",
+              """class SAFTaskWorker {
+            factory SAFTaskWorker() => _instance;
+            SAFTaskWorker._();
+            static final _instance = SAFTaskWorker._();""",
+              """class SAFTaskWorker {
+            factory SAFTaskWorker() => _instance;
+            SAFTaskWorker._();
+            static final _instance = SAFTaskWorker._();
+            static const _poolSize = 4;
+
+            final _slots = <_SafWorkerSlot>[];
+            final _loads = <int>[];
+            Future<void>? _disposing;
+
+            Future<void> init() async {
+              if (_disposing != null) await _disposing;
+              if (_slots.isEmpty) {
+                _slots.add(_SafWorkerSlot());
+                _loads.add(0);
+              }
+              await _slots.first.init();
+            }
+
+            int _pickSlotIndex() {
+              for (var i = 0; i < _slots.length; i++) {
+                if (_loads[i] == 0) return i;
+              }
+              if (_slots.length < _poolSize) {
+                _slots.add(_SafWorkerSlot());
+                _loads.add(0);
+                return _slots.length - 1;
+              }
+              var best = 0;
+              for (var i = 1; i < _slots.length; i++) {
+                if (_loads[i] < _loads[best]) best = i;
+              }
+              return best;
+            }
+
+            Future<T> runTask<T>(Function function, List<dynamic> args) async {
+              if (_disposing != null) throw StateError('SAF worker is closing');
+              final index = _pickSlotIndex();
+              final slot = _slots[index];
+              _loads[index]++;
+              try {
+                return await slot.runTask<T>(function, args);
+              } finally {
+                if (index < _loads.length && identical(_slots[index], slot)) {
+                  _loads[index]--;
+                }
+              }
+            }
+
+            Future<void> dispose() => _disposing ??= Future.wait(
+              _slots.map((slot) => slot.dispose()),
+            ).whenComplete(() {
+              _slots.clear();
+              _loads.clear();
+              _disposing = null;
+            });
+          }
+
+          class _SafWorkerSlot {""",
+          )
+
+          replace_once(
+              "packages/venera_saf/lib/src/entities.dart",
+              "        final chunk = file.readSync(64 * 1024);",
+              "        final chunk = file.readSync(512 * 1024);",
+          )
+
+          # 4. 阅读器读本地图去掉多余的 exists() 和 length()，3次SAF解析降为1次
+          replace_once(
+              "lib/foundation/image_provider/reader_image.dart",
+              """      if (imageKey.startsWith('file://')) {
+                  final file = createLocalFile(imageKey.substring(7));
+                  final exists = await file.exists();
+                  checkStop();
+                  if (exists) {
+                    imageBytes = await readFileBytesChecked(
+                      file,
+                      requireNonEmpty: true,
+                      checkStop: checkStop,
+                      cancelSignal: BaseImageProvider.cancelSignalOf(checkStop),
+                      canRetry: () => BaseImageProvider.canRetryAfterFailure(checkStop),
+                    );
+                  } else {
+                    throw FileSystemException('File not found', file.path);
+                  }
+                }""",
+              """      if (imageKey.startsWith('file://')) {
+                  final file = createLocalFile(imageKey.substring(7));
+                  final cancelSignal = BaseImageProvider.cancelSignalOf(checkStop);
+                  for (var attempt = 0; ; attempt++) {
+                    checkStop();
+                    try {
+                      final data = await file.readAsBytes();
+                      checkStop();
+                      if (data.isEmpty) {
+                        throw FileSystemException('Empty file read', file.path);
+                      }
+                      imageBytes = data;
+                      break;
+                    } on FileSystemException {
+                      if (attempt >= 2 ||
+                          !BaseImageProvider.canRetryAfterFailure(checkStop)) {
+                        rethrow;
+                      }
+                      final delay = Future<void>.delayed(
+                        Duration(milliseconds: 150 * (attempt + 1)),
+                      );
+                      await Future.any([delay, cancelSignal]);
+                      checkStop();
+                    }
+                  }
+                }""",
+          )
+
+          # 5. 本地列表封面缩略解码（最大边480px，降8~10倍内存）+ 去掉多余 exists()
+          replace_once(
+              "lib/features/local_comics/local_comic_image.dart",
+              "import 'dart:async' show Future;",
+              "import 'dart:async' show Future;\nimport 'dart:ui' show TargetImageSize;",
+          )
+
+          replace_once(
+              "lib/features/local_comics/local_comic_image.dart",
+              """  @override
+            Future<Uint8List> load(chunkEvents, checkStop) async {
+              checkStop();
+              File? file = coverFile;
+              final exists = await file.exists();
+              checkStop();
+              if (!exists) {
+                file = null;
+                var dir = comicDirectory;
+                final directoryExists = await dir.exists();
+                checkStop();
+                if (!directoryExists) {
+                  throw OperationFailure.message("Error: Comic not found.");
+                }
+                file = await _inferCover(dir, checkStop);
+              }
+              if (file == null) {
+                throw OperationFailure.message("Error: Cover not found.");
+              }
+              checkStop();
+              var data = await file.readAsBytes();
+              if (data.isEmpty) {
+                throw OperationFailure.message("Exception: Empty file(${file.path}).");
+              }
+              checkStop();
+              return data;
+            }""",
+              """  @override
+            TargetImageSize targetSizeForImage(int width, int height) {
+              if (width <= 0 || height <= 0) {
+                return TargetImageSize(width: width, height: height);
+              }
+              const maxEdge = 480;
+              if (width <= maxEdge && height <= maxEdge) {
+                return TargetImageSize(width: width, height: height);
+              }
+              final scale = width >= height ? maxEdge / width : maxEdge / height;
+              final targetW = (width * scale).round();
+              final targetH = (height * scale).round();
+              return TargetImageSize(
+                width: targetW < 1 ? 1 : targetW,
+                height: targetH < 1 ? 1 : targetH,
+              );
+            }
+
+            @override
+            Future<Uint8List> load(chunkEvents, checkStop) async {
+              checkStop();
+              try {
+                final data = await coverFile.readAsBytes();
+                checkStop();
+                if (data.isNotEmpty) return data;
+              } on FileSystemException {
+                // Fall through to infer cover from comic directory.
+              }
+              checkStop();
+              var dir = comicDirectory;
+              final directoryExists = await dir.exists();
+              checkStop();
+              if (!directoryExists) {
+                throw OperationFailure.message("Error: Comic not found.");
+              }
+              final file = await _inferCover(dir, checkStop);
+              if (file == null) {
+                throw OperationFailure.message("Error: Cover not found.");
+              }
+              checkStop();
+              var data = await file.readAsBytes();
+              if (data.isEmpty) {
+                throw OperationFailure.message("Exception: Empty file(${file.path}).");
+              }
+              checkStop();
+              return data;
+            }""",
+          )
+
+          # 6. 瀑布流/连续模式：合理占位高度（防止瞬间并发雪崩和画面跳动）+ 1.5屏预加载缓冲区
+          replace_once(
+              "lib/features/reader/comic_image.dart",
+              """        } else {
+                    if (width == double.infinity) {
+                      width = constrains.maxWidth;
+                      height = 300;
+                    } else if (height == double.infinity) {
+                      height = constrains.maxHeight;
+                      width = 300;
+                    }
+                  }""",
+              """        } else {
+                    if (width == double.infinity) {
+                      width = constrains.maxWidth;
+                      height = constrains.maxWidth.isFinite && constrains.maxWidth > 0
+                          ? constrains.maxWidth * 1.4
+                          : 300.0;
+                    } else if (height == double.infinity) {
+                      height = constrains.maxHeight;
+                      width = constrains.maxHeight.isFinite && constrains.maxHeight > 0
+                          ? constrains.maxHeight * 0.72
+                          : 300.0;
+                    }
+                  }""",
+          )
+
+          replace_once(
+              "lib/features/reader/continuous_view.dart",
+              """    Widget widget = ScrollablePositionedList.builder(
+                initialScrollIndex: currentPage,
+                itemScrollController: itemScrollController,
+                itemPositionsListener: itemPositionsListener,
+                itemCount: _flowItemCount,
+                addSemanticIndexes: false,
+                scrollDirection: data.vertical ? Axis.vertical : Axis.horizontal,""",
+              """    final cacheSpan = data.vertical
+                  ? this.widget.readerSize().height
+                  : this.widget.readerSize().width;
+              Widget widget = ScrollablePositionedList.builder(
+                initialScrollIndex: currentPage,
+                itemScrollController: itemScrollController,
+                itemPositionsListener: itemPositionsListener,
+                itemCount: _flowItemCount,
+                addSemanticIndexes: false,
+                minCacheExtent: math.max(500.0, cacheSpan.isFinite ? cacheSpan * 1.5 : 500.0),
+                scrollDirection: data.vertical ? Axis.vertical : Axis.horizontal,""",
+          )
+
+          print("All optimizations applied successfully!")
+          EOF
+
+      - name: 如勾选共存模式，修改包名与应用名称
+        if: ${{ inputs.coexist }}
+        run: |
+          python3 - <<'EOF'
+          from pathlib import Path
+
+          gradle = Path("android/app/build.gradle")
+          gradle.write_text(
+              gradle.read_text(encoding="utf-8").replace(
+                  'applicationId = "com.github.cyrilpeng.veneranext"',
+                  'applicationId = "com.github.cyrilpeng.veneranext.custom"',
+                  1,
+              ),
+              encoding="utf-8",
+          )
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          manifest.write_text(
+              manifest.read_text(encoding="utf-8").replace(
+                  'android:label="VeneraNext"',
+                  'android:label="VeneraNext 优化"',
+                  1,
+              ),
+              encoding="utf-8",
+          )
+          EOF
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          flutter-version-file: pubspec.yaml
+          architecture: x64
+          cache: true
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: 'oracle'
+          java-version: '17'
+          cache: gradle
+          cache-dependency-path: |
+            android/**/*.gradle*
+            android/gradle/wrapper/gradle-wrapper.properties
+            pubspec.lock
+
+      - name: 自动生成临时 Release 签名证书
+        run: |
+          keytool -genkeypair -noprompt \
+            -keystore android/my-release.keystore \
+            -storepass venera123456 \
+            -keypass venera123456 \
+            -alias mykey \
+            -dname "CN=VeneraNext Custom,O=Custom,C=CN" \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000
+          printf '%s\n' \
+            'storePassword=venera123456' \
+            'keyPassword=venera123456' \
+            'keyAlias=mykey' \
+            'storeFile=../my-release.keystore' \
+            > android/key.properties
+
+      - name: 准备 Rust Android 工具链
+        run: |
+          python3 .github/scripts/prepare_rust_toolchain.py \
+            --target aarch64-linux-android \
+            --target armv7-linux-androideabi \
+            --target x86_64-linux-android
+
+      - name: 配置 Gradle 插件仓库
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/plugin-repositories.gradle <<'EOF'
+          settingsEvaluated { settings ->
+              settings.pluginManagement.repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          EOF
+
+      - name: 获取 Flutter 依赖
+        run: flutter pub get --enforce-lockfile
+
+      - name: 编译 Android Release APK
+        run: flutter build apk --release --flavor mobile
+
+      - name: 上传 APK (arm64-v8a，绝大多数安卓手机用这个)
+        uses: actions/upload-artifact@v7
+        with:
+          name: apk-arm64-v8a
+          path: build/app/outputs/apk/mobile/release/*-arm64-v8a.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 上传通用 APK (universal 备用)
+        uses: actions/upload-artifact@v7
+        with:
+          name: apk-universal
+          path: build/app/outputs/apk/mobile/release/*-android.apk
+          if-no-files-found: error
+          retention-days: 30
