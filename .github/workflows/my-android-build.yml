@@ -19,6 +19,11 @@ on:
         required: true
         type: boolean
         default: true
+      hide_sponsor:
+        description: '移除主页与设置页的「赞助项目」，以及关于页的版本号/检查更新/GitHub 入口与启动更新弹窗'
+        required: true
+        type: boolean
+        default: true
 
 concurrency:
   group: my-android-build-${{ github.repository }}-${{ github.ref }}
@@ -2658,7 +2663,372 @@ jobs:
           print("All 23 ultimate optimizations applied successfully!")
           EOF
 
-      - name: 如勾选共存模式，修改包名与应用名称
+      - name: 如勾选隐藏赞助入口，移除主页与设置页的赞助项目字样与入口
+        if: ${{ inputs.hide_sponsor }}
+        run: |
+          python3 - <<'EOF'
+          from pathlib import Path
+
+          def replace_once(path_str: str, old: str, new: str) -> None:
+              p = Path(path_str)
+              text = p.read_text(encoding="utf-8")
+              assert old in text, f"Target snippet not found in {path_str}"
+              assert text.count(old) == 1, f"Target snippet matched multiple times in {path_str}"
+              p.write_text(text.replace(old, new, 1), encoding="utf-8")
+              print(f"[OK] Hide sponsor patched {path_str}")
+
+          replace_once(
+              "lib/app_shell/home_page.dart",
+              "import 'package:venera_next/features/settings/sponsors.dart';\n",
+              "",
+          )
+
+          replace_once(
+              "lib/app_shell/home_page.dart",
+              """      final layout = HomeLayout.read();
+                final sponsorButton = TextButton.icon(
+                  icon: const Icon(Icons.favorite_border),
+                  label: Text('Sponsor the project'.tl),
+                  onPressed: () => context.to(() => const SponsorsPage()),
+                );
+                final view = SmoothCustomScrollView(
+                  slivers: [
+                    SliverPadding(padding: EdgeInsets.only(top: context.padding.top)),
+                    const SearchEntry(),
+                    const SyncStatusSummary(),
+                    if (layout.showLayoutShortcut)
+                      SliverToBoxAdapter(
+                        child: OverflowBar(
+                          alignment: MainAxisAlignment.spaceBetween,
+                          spacing: 8,
+                          children: [
+                            sponsorButton,
+                            TextButton.icon(
+                              icon: const Icon(Icons.dashboard_customize_outlined),
+                              label: Text('Customize home'.tl),
+                              onPressed: () => context.to(() => const HomeLayoutPage()),
+                            ),
+                          ],
+                        ).paddingHorizontal(8),
+                      ),
+                    for (final module in layout.order)
+                      if (!layout.hidden.contains(module))
+                        KeyedSubtree(
+                          key: ValueKey(module.id),
+                          child: _buildSummary(context, module),
+                        ),
+                    if (!layout.showLayoutShortcut)
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
+                          child: Center(child: sponsorButton),
+                        ),
+                      ),
+                  ],
+                );""",
+              """      final layout = HomeLayout.read();
+                final view = SmoothCustomScrollView(
+                  slivers: [
+                    SliverPadding(padding: EdgeInsets.only(top: context.padding.top)),
+                    const SearchEntry(),
+                    const SyncStatusSummary(),
+                    if (layout.showLayoutShortcut)
+                      SliverToBoxAdapter(
+                        child: OverflowBar(
+                          alignment: MainAxisAlignment.end,
+                          spacing: 8,
+                          children: [
+                            TextButton.icon(
+                              icon: const Icon(Icons.dashboard_customize_outlined),
+                              label: Text('Customize home'.tl),
+                              onPressed: () => context.to(() => const HomeLayoutPage()),
+                            ),
+                          ],
+                        ).paddingHorizontal(8),
+                      ),
+                    for (final module in layout.order)
+                      if (!layout.hidden.contains(module))
+                        KeyedSubtree(
+                          key: ValueKey(module.id),
+                          child: _buildSummary(context, module),
+                        ),
+                  ],
+                );""",
+          )
+
+          replace_once(
+              "lib/features/settings/settings_page.dart",
+              "import 'package:venera_next/features/settings/sponsors.dart';\n",
+              "",
+          )
+
+          replace_once(
+              "lib/features/settings/settings_page.dart",
+              """    return ListView.builder(
+                padding: EdgeInsets.zero,
+                itemCount: categories.length + 1,
+                itemBuilder: (context, index) => index == categories.length
+                    ? buildSponsorBanner()
+                    : buildItem(categories[index].tl, index),
+              );
+            }
+
+            Widget buildSponsorBanner() {
+              return SafeArea(
+                top: false,
+                minimum: const EdgeInsets.fromLTRB(12, 8, 12, 16),
+                child: Material(
+                  color: colors.primaryContainer,
+                  borderRadius: BorderRadius.circular(12),
+                  clipBehavior: Clip.antiAlias,
+                  child: ListTile(
+                    leading: const Icon(Icons.favorite_border),
+                    title: Text(
+                      'Sponsor the project'.tl,
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    subtitle: Text('Open source, free, ad-free. Donations optional.'.tl),
+                    trailing: const Icon(Icons.chevron_right),
+                    textColor: colors.onPrimaryContainer,
+                    iconColor: colors.onPrimaryContainer,
+                    onTap: () => context.to(() => const SponsorsPage()),
+                  ),
+                ),
+              );
+            }""",
+              """    return ListView.builder(
+                padding: EdgeInsets.only(
+                  bottom: MediaQuery.of(context).padding.bottom + 12,
+                ),
+                itemCount: categories.length,
+                itemBuilder: (context, index) => buildItem(categories[index].tl, index),
+              );
+            }""",
+          )
+
+          replace_once(
+              "lib/features/settings/about.dart",
+              """import 'dart:async';
+          import 'dart:math' as math;
+          import 'package:venera_next/foundation/application_preferences.dart';
+
+          import 'package:flutter/material.dart';
+          import 'package:venera_next/components/changelog_markdown.dart';
+          import 'package:url_launcher/url_launcher_string.dart';
+          import 'package:venera_next/components/appbar.dart';
+          import 'package:venera_next/components/scroll.dart';
+          import 'package:venera_next/features/settings/setting_components.dart';
+          import 'package:venera_next/foundation/app.dart';
+          import 'package:venera_next/foundation/app_profile.dart';
+          import 'package:venera_next/foundation/context.dart';
+          import 'package:venera_next/foundation/translations.dart';
+          import 'package:venera_next/foundation/widget_utils.dart';
+          import 'package:venera_next/components/application_update_prompt.dart';""",
+              """import 'dart:math' as math;
+
+          import 'package:flutter/material.dart';
+          import 'package:venera_next/components/changelog_markdown.dart';
+          import 'package:venera_next/components/appbar.dart';
+          import 'package:venera_next/components/scroll.dart';
+          import 'package:venera_next/foundation/app_profile.dart';
+          import 'package:venera_next/foundation/context.dart';
+          import 'package:venera_next/foundation/translations.dart';
+          import 'package:venera_next/foundation/widget_utils.dart';""",
+          )
+
+          replace_once(
+              "lib/features/settings/about.dart",
+              """class _AboutSettingsState extends State<AboutSettings> {
+            ApplicationUpdatePrompt? _checking;
+            bool _checkingNetwork = false;
+
+            Future<void> _checkUpdate() async {
+              if (_checking != null) return;
+              final prompt = ApplicationUpdatePrompt(
+                context: context,
+                service: ApplicationUpdateScope.of(context),
+              );
+              setState(() {
+                _checking = prompt;
+                _checkingNetwork = true;
+              });
+              try {
+                await prompt.check(
+                  onChecked: () {
+                    if (mounted && identical(_checking, prompt)) {
+                      setState(() => _checkingNetwork = false);
+                    }
+                  },
+                );
+              } finally {
+                if (mounted && identical(_checking, prompt)) {
+                  setState(() {
+                    _checking = null;
+                    _checkingNetwork = false;
+                  });
+                }
+              }
+            }
+
+            @override
+            void dispose() {
+              unawaited(_checking?.closeAndWait());
+              super.dispose();
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              return SmoothCustomScrollView(
+                slivers: [
+                  SliverAppbar(title: Text("About".tl)),
+                  SizedBox(
+                    height: 112,
+                    width: double.infinity,
+                    child: Center(
+                      child: Container(
+                        width: 112,
+                        height: 112,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(136),
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: const Image(
+                          image: AssetImage("assets/app_icon.png"),
+                          filterQuality: FilterQuality.medium,
+                        ),
+                      ),
+                    ),
+                  ).paddingTop(16).toSliver(),
+                  Column(
+                    children: [
+                      const SizedBox(height: 8),
+                      Text(
+                        'V${AppProfile.current.displayVersion(App.version)}',
+                        style: const TextStyle(fontSize: 16),
+                        textAlign: TextAlign.center,
+                      ),
+                      Text(
+                        "VeneraNext is a free and open-source app for comic reading.".tl,
+                      ),
+                      const SizedBox(height: 8),
+                    ],
+                  ).toSliver(),
+                  ListTile(
+                    title: Text("Check for updates".tl),
+                    trailing: FilledButton(
+                      onPressed: _checking == null ? _checkUpdate : null,
+                      child: _checkingNetwork
+                          ? SizedBox.square(
+                              dimension: 16,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                semanticsLabel: 'Check for updates'.tl,
+                              ),
+                            )
+                          : Text('Check'.tl),
+                    ),
+                  ).toSliver(),
+                  ListTile(
+                    title: Text("Changelog".tl),
+                    trailing: const Icon(Icons.keyboard_arrow_right),
+                    onTap: () {
+                      context.to(() => const ChangelogPage());
+                    },
+                  ).toSliver(),
+                  SwitchSetting.preference(
+                    title: 'Notify about updates on startup'.tl,
+                    preference: AppPreferences.notifyUpdateOnStart,
+                  ).toSliver(),
+                  if (AppProfile.current.isTv)
+                    ListTile(
+                      leading: const Icon(Icons.tv),
+                      title: const Text('Android TV'),
+                      subtitle: Text(
+                        'TV updates are published alongside mobile releases. Choose an android-tv APK; mobile and TV apps keep separate data.'
+                            .tl,
+                      ),
+                    ).toSliver(),
+                  ListTile(
+                    title: const Text("Github"),
+                    trailing: const Icon(Icons.open_in_new),
+                    onTap: () {
+                      launchUrlString("https://github.com/CyrilPeng/venera-next");
+                    },
+                  ).toSliver(),
+                ],
+              );
+            }
+          }""",
+              """class _AboutSettingsState extends State<AboutSettings> {
+            @override
+            Widget build(BuildContext context) {
+              return SmoothCustomScrollView(
+                slivers: [
+                  SliverAppbar(title: Text("About".tl)),
+                  SizedBox(
+                    height: 112,
+                    width: double.infinity,
+                    child: Center(
+                      child: Container(
+                        width: 112,
+                        height: 112,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(136),
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: const Image(
+                          image: AssetImage("assets/app_icon.png"),
+                          filterQuality: FilterQuality.medium,
+                        ),
+                      ),
+                    ),
+                  ).paddingTop(16).toSliver(),
+                  Column(
+                    children: [
+                      const SizedBox(height: 8),
+                      Text(
+                        "VeneraNext is a free and open-source app for comic reading.".tl,
+                      ),
+                      const SizedBox(height: 8),
+                    ],
+                  ).toSliver(),
+                  ListTile(
+                    title: Text("Changelog".tl),
+                    trailing: const Icon(Icons.keyboard_arrow_right),
+                    onTap: () {
+                      context.to(() => const ChangelogPage());
+                    },
+                  ).toSliver(),
+                  if (AppProfile.current.isTv)
+                    ListTile(
+                      leading: const Icon(Icons.tv),
+                      title: const Text('Android TV'),
+                      subtitle: Text(
+                        'TV updates are published alongside mobile releases. Choose an android-tv APK; mobile and TV apps keep separate data.'
+                            .tl,
+                      ),
+                    ).toSliver(),
+                ],
+              );
+            }
+          }""",
+          )
+
+          replace_once(
+              "lib/foundation/startup_update_check.dart",
+              """  Future<void> _checkApplication() async {
+              // Let a synchronous close retire this mount before admitting new HTTP work.
+              await Future<void>.value();
+              _scope.check();
+              if (applicationCheckEnabled()) await checkApplication(_scope);
+            }""",
+              """  Future<void> _checkApplication() async {
+              return;
+            }""",
+          )
+          EOF
+
+      - name: 如勾选共存模式，修改包名（保留原应用名称 VeneraNext）
         if: ${{ inputs.coexist }}
         run: |
           python3 - <<'EOF'
@@ -2676,12 +3046,6 @@ jobs:
               "android/app/build.gradle",
               'applicationId = "com.github.cyrilpeng.veneranext"',
               'applicationId = "com.github.cyrilpeng.veneranext.custom"',
-          )
-
-          replace_once(
-              "android/app/src/main/AndroidManifest.xml",
-              'android:label="VeneraNext"',
-              'android:label="VeneraNext 终极版"',
           )
           EOF
 
