@@ -1,16 +1,21 @@
-name: 我的 Android 优化版免密钥构建
-run-name: 我的 Android 优化版构建 (${{ github.ref_name }})
+name: 我的 Android 终极优化版构建
+run-name: 我的 Android 终极优化版 (${{ github.ref_name }})
 
 on:
   workflow_dispatch:
     inputs:
       apply_optimizations:
-        description: '应用全部性能优化（SAF 缓存/直开/4线程并发 + 封面缩略 + 瀑布流预加载与防抖）'
+        description: '应用全部深度性能优化（SAF直连+C++线程缓存+4核窃取池+瀑布流解码预加载+全站封面缩略+数据库/启动/120Hz专项优化）'
         required: true
         type: boolean
         default: true
       coexist:
-        description: '改包名与官方版共存（勾选后可直接安装测试，不覆盖原版）'
+        description: '改包名与官方版共存（勾选后可直接安装对比测试，不覆盖原版）'
+        required: true
+        type: boolean
+        default: true
+      arm64_only:
+        description: '仅构建 arm64-v8a（现代安卓手机专用，构建提速约 60%；如需老旧 32 位/通用包请取消勾选）'
         required: true
         type: boolean
         default: true
@@ -24,7 +29,7 @@ permissions:
 
 jobs:
   build_android_mobile:
-    name: 构建 Android 手机版优化 Release APK
+    name: 构建 Android 手机版终极优化 Release APK
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
@@ -33,7 +38,7 @@ jobs:
       - name: 释放构建磁盘空间
         run: rm -rf /opt/hostedtoolcache
 
-      - name: 应用全部 SAF 与瀑布流性能优化补丁
+      - name: 应用全部 23 项全栈性能优化补丁
         if: ${{ inputs.apply_optimizations }}
         run: |
           python3 - <<'EOF'
@@ -47,7 +52,11 @@ jobs:
               p.write_text(text.replace(old, new, 1), encoding="utf-8")
               print(f"[OK] Patched {path_str}")
 
-          # 1. 调大 SAF 目录索引缓存（5秒/32目录 -> 60秒/256目录/65536条目）
+          # =====================================================================
+          # 一、SAF & Native C++ 引擎级极限加速（彻底解决本地导入漫画越往后越卡）
+          # =====================================================================
+
+          # 1. SafDirectoryIndexCache.kt: 扩大缓存(60s/256目录/65536条) + 单目录精准失效 + 零拷贝 map 写入
           replace_once(
               "packages/venera_saf/android/src/main/kotlin/com/cyrilpeng/venera_saf/SafDirectoryIndexCache.kt",
               """    private val ttlMillis: Long = 5_000,
@@ -58,26 +67,87 @@ jobs:
               private val maxEntries: Int = 65_536,""",
           )
 
-          # 2. 优化 SafDocuments.kt：缓存授权与根节点、命中索引时跳过逐层 Binder IPC，失败自动失效回退
+          replace_once(
+              "packages/venera_saf/android/src/main/kotlin/com/cyrilpeng/venera_saf/SafDirectoryIndexCache.kt",
+              """    @Synchronized fun invalidate() {
+                  generation++
+                  entries.clear()
+                  count = 0
+              }""",
+              """    @Synchronized fun rememberMap(key: String, names: Map<String, T>, ticket: Long) {
+                  if (ticket != generation) return
+                  entries.remove(key)?.let { count -= it.names.size }
+                  if (names.size > maxEntries) return
+                  while (entries.isNotEmpty() &&
+                      (entries.size >= maxDirectories || count + names.size > maxEntries)) {
+                      val oldest = entries.entries.iterator()
+                      count -= oldest.next().value.names.size
+                      oldest.remove()
+                  }
+                  entries[key] = Entry(nowMillis(), names)
+                  count += names.size
+              }
+
+              @Synchronized fun evict(key: String) {
+                  entries.remove(key)?.let { count -= it.names.size }
+              }
+
+              @Synchronized fun invalidate() {
+                  generation++
+                  entries.clear()
+                  count = 0
+              }""",
+          )
+
+          # 2. SafDocuments.kt:
+          #    - 缓存 grants + knownTreePaths + rootNodes，消除 SharedPreferences 锁与重复 IPC
+          #    - 单目录细粒度锁(Single-flight)避免 4 线程并发冷目录惊群
+          #    - ExternalStorageProvider 直连 URI 快速通道（冷漫画 0 次目录扫描，1 次 Binder IPC 直开）
+          #    - 缺失文件/目录误开绝不清空全局缓存，单目录未命中只刷新当前目录
+          #    - list 优先读索引缓存；stat 对 size<=0 复核实时节点，杜绝写入后 length() 竞态
+          replace_once(
+              "packages/venera_saf/android/src/main/kotlin/com/cyrilpeng/venera_saf/SafDocuments.kt",
+              "import java.util.Locale",
+              "import java.util.Locale\nimport java.util.concurrent.ConcurrentHashMap",
+          )
+
           replace_once(
               "packages/venera_saf/android/src/main/kotlin/com/cyrilpeng/venera_saf/SafDocuments.kt",
               """    private val grantLock = Any()
               private val directoryIndexes = SafDirectoryIndexCache<Node>(nameOf = { it.name })
               private var indexedGrants = emptySet<Triple<Uri, Boolean, Boolean>>()""",
               """    private val grantLock = Any()
+              private val grantFetchLock = Any()
+              private val dirLocks = ConcurrentHashMap<String, Any>()
               private val directoryIndexes = SafDirectoryIndexCache<Node>(nameOf = { it.name })
               private var indexedGrants = emptySet<Triple<Uri, Boolean, Boolean>>()
               private var cachedGrants: List<Grant>? = null
               private var cachedGrantsAt: Long = 0L
+              private var cachedKnownPaths: List<String> = emptyList()
               private val rootNodes = mutableMapOf<Pair<Uri, String>, Pair<Long, Node>>()
 
               private fun nowMs(): Long = System.nanoTime() / 1_000_000
 
-              private fun invalidateCaches() {
+              private fun dirLock(key: String): Any {
+                  val existing = dirLocks[key]
+                  if (existing != null) return existing
+                  val created = Any()
+                  return dirLocks.putIfAbsent(key, created) ?: created
+              }
+
+              private fun invalidateDirectoryCaches() {
+                  directoryIndexes.invalidate()
+                  synchronized(grantLock) {
+                      rootNodes.clear()
+                  }
+              }
+
+              private fun invalidateAllCaches() {
                   directoryIndexes.invalidate()
                   synchronized(grantLock) {
                       cachedGrants = null
                       cachedGrantsAt = 0L
+                      cachedKnownPaths = emptyList()
                       rootNodes.clear()
                   }
               }""",
@@ -100,7 +170,7 @@ jobs:
                   directoryIndexes.invalidate()
               }""",
               """    fun configure(context: Context) {
-                  invalidateCaches()
+                  invalidateAllCaches()
                   resolver = context.applicationContext.contentResolver
                   preferences = context.applicationContext.getSharedPreferences("venera_saf_grants", Context.MODE_PRIVATE)
                   grants(fresh = true)
@@ -111,7 +181,7 @@ jobs:
                       throw SafFailure(13, "Directory picker did not return a persistent tree grant")
                   }
                   io.takePersistableUriPermission(uri, flags)
-                  invalidateCaches()
+                  invalidateAllCaches()
               }""",
           )
 
@@ -144,24 +214,36 @@ jobs:
                           }
                       }
                   }
-                  val active = io.persistedUriPermissions.filter {
-                      DocumentsContract.isTreeUri(it.uri) && (it.isReadPermission || it.isWritePermission)
-                  }.map { Grant(it.uri, DocumentsContract.getTreeDocumentId(it.uri), it.isReadPermission, it.isWritePermission) }
-                      .distinctBy { Pair(it.uri.authority, it.id) }
-                  synchronized(grantLock) {
-                      val permissions = active.map { Triple(it.uri, it.read, it.write) }.toSet()
-                      if (permissions != indexedGrants) {
-                          directoryIndexes.invalidate()
-                          rootNodes.clear()
-                          indexedGrants = permissions
+                  synchronized(grantFetchLock) {
+                      if (!fresh) {
+                          val now = nowMs()
+                          synchronized(grantLock) {
+                              val cached = cachedGrants
+                              if (cached != null && now - cachedGrantsAt in 0 until 5_000) {
+                                  return cached
+                              }
+                          }
                       }
-                      cachedGrants = active
-                      cachedGrantsAt = nowMs()
-                      val storage = preferences ?: throw SafFailure(5, "Grant registry is unavailable")
-                      val known = storage.getStringSet("known_tree_ids", emptySet())!!.toMutableSet()
-                      if (known.addAll(active.map { it.id })) storage.edit().putStringSet("known_tree_ids", known).apply()
+                      val active = io.persistedUriPermissions.filter {
+                          DocumentsContract.isTreeUri(it.uri) && (it.isReadPermission || it.isWritePermission)
+                      }.map { Grant(it.uri, DocumentsContract.getTreeDocumentId(it.uri), it.isReadPermission, it.isWritePermission) }
+                          .distinctBy { Pair(it.uri.authority, it.id) }
+                      synchronized(grantLock) {
+                          val permissions = active.map { Triple(it.uri, it.read, it.write) }.toSet()
+                          if (permissions != indexedGrants) {
+                              directoryIndexes.invalidate()
+                              rootNodes.clear()
+                              indexedGrants = permissions
+                          }
+                          val storage = preferences ?: throw SafFailure(5, "Grant registry is unavailable")
+                          val known = storage.getStringSet("known_tree_ids", emptySet())!!.toMutableSet()
+                          if (known.addAll(active.map { it.id })) storage.edit().putStringSet("known_tree_ids", known).apply()
+                          cachedKnownPaths = known.map { PREFIX + it }.sortedByDescending { it.length }
+                          cachedGrants = active
+                          cachedGrantsAt = nowMs()
+                      }
+                      return active
                   }
-                  return active
               }""",
           )
 
@@ -169,10 +251,91 @@ jobs:
               "packages/venera_saf/android/src/main/kotlin/com/cyrilpeng/venera_saf/SafDocuments.kt",
               """    private fun grant(path: String): Grant {
                   validPath(path)
-                  val active = grants()""",
+                  val active = grants()
+                  val known = preferences?.getStringSet("known_tree_ids", emptySet()) ?: emptySet()
+                  val longest = known.map { PREFIX + it }.filter { path == it || path.startsWith(it + "/") }
+                      .maxOfOrNull { it.length }
+                      ?: throw SafFailure(13, "No persistent directory permission for $path")
+                  val selected = active.filter { it.path.length == longest && (path == it.path || path.startsWith(it.path + "/")) }
+                  if (selected.isEmpty()) throw SafFailure(13, "Persistent directory permission was revoked for $path")
+                  if (selected.size != 1) throw SafFailure(22, "Multiple document providers share this tree ID: $path")
+                  return selected.single()
+              }""",
               """    private fun grant(path: String, fresh: Boolean = false): Grant {
                   validPath(path)
-                  val active = grants(fresh = fresh)""",
+                  val active = grants(fresh = fresh)
+                  val knownPaths = synchronized(grantLock) { cachedKnownPaths }
+                  val longest = knownPaths.firstOrNull { path == it || path.startsWith(it + "/") }?.length
+                      ?: throw SafFailure(13, "No persistent directory permission for $path")
+                  val selected = active.filter { it.path.length == longest && (path == it.path || path.startsWith(it.path + "/")) }
+                  if (selected.isEmpty()) throw SafFailure(13, "Persistent directory permission was revoked for $path")
+                  if (selected.size != 1) throw SafFailure(22, "Multiple document providers share this tree ID: $path")
+                  return selected.single()
+              }""",
+          )
+
+          replace_once(
+              "packages/venera_saf/android/src/main/kotlin/com/cyrilpeng/venera_saf/SafDocuments.kt",
+              """    private fun children(grant: Grant, parent: Node): List<Node> {
+                  if (!parent.directory) throw SafFailure(20, "Document is not a directory")
+                  val ticket = directoryIndexes.ticket()
+                  val uri = DocumentsContract.buildChildDocumentsUriUsingTree(grant.uri, parent.id)
+                  val result = mutableListOf<Node>()
+                  io.query(uri, projection, null, null, null)?.use { cursor ->
+                      while (cursor.moveToNext()) {
+                          val id = cursor.getString(0)
+                          val name = cursor.getString(1) ?: throw SafFailure(5, "Provider omitted a document name")
+                          validName(name)
+                          result.add(Node(DocumentsContract.buildDocumentUriUsingTree(grant.uri, id),
+                              id, name, cursor.getString(2) == Document.MIME_TYPE_DIR,
+                              if (cursor.isNull(3)) -1 else cursor.getLong(3),
+                              if (cursor.isNull(4)) 0 else cursor.getLong(4),
+                              if (cursor.isNull(5)) 0 else cursor.getInt(5)))
+                      }
+                      if (result.map { it.name }.distinct().size != result.size) {
+                          throw SafFailure(17, "Provider returned ambiguous duplicate display names")
+                      }
+                      directoryIndexes.remember(indexKey(grant, parent), result, ticket)
+                      return result
+                  }
+                  throw SafFailure(5, "Document provider is unavailable: ${grant.uri.authority}")
+              }""",
+              """    private fun childrenMap(grant: Grant, parent: Node, useCache: Boolean): Map<String, Node> {
+                  if (!parent.directory) throw SafFailure(20, "Document is not a directory")
+                  val key = indexKey(grant, parent)
+                  if (useCache) {
+                      directoryIndexes.find(key)?.let { return it }
+                  }
+                  synchronized(dirLock(key)) {
+                      if (useCache) {
+                          directoryIndexes.find(key)?.let { return it }
+                      }
+                      val ticket = directoryIndexes.ticket()
+                      val uri = DocumentsContract.buildChildDocumentsUriUsingTree(grant.uri, parent.id)
+                      val map = LinkedHashMap<String, Node>()
+                      io.query(uri, projection, null, null, null)?.use { cursor ->
+                          while (cursor.moveToNext()) {
+                              val id = cursor.getString(0)
+                              val name = cursor.getString(1) ?: throw SafFailure(5, "Provider omitted a document name")
+                              validName(name)
+                              val entry = Node(DocumentsContract.buildDocumentUriUsingTree(grant.uri, id),
+                                  id, name, cursor.getString(2) == Document.MIME_TYPE_DIR,
+                                  if (cursor.isNull(3)) -1 else cursor.getLong(3),
+                                  if (cursor.isNull(4)) 0 else cursor.getLong(4),
+                                  if (cursor.isNull(5)) 0 else cursor.getInt(5))
+                              if (map.put(name, entry) != null) {
+                                  throw SafFailure(17, "Provider returned ambiguous duplicate display names")
+                              }
+                          }
+                          directoryIndexes.rememberMap(key, map, ticket)
+                          return map
+                      }
+                      throw SafFailure(5, "Document provider is unavailable: ${grant.uri.authority}")
+                  }
+              }
+
+              private fun children(grant: Grant, parent: Node): List<Node> =
+                  childrenMap(grant, parent, useCache = false).values.toList()""",
           )
 
           replace_once(
@@ -213,7 +376,15 @@ jobs:
                   }
                   return current
               }""",
-              """    private fun rootNode(grant: Grant, useIndex: Boolean): Node {
+              """    private fun directDocumentId(grant: Grant, path: String): String? {
+                  if (grant.uri.authority != "com.android.externalstorage.documents") return null
+                  val segs = parts(grant, path)
+                  if (segs.isEmpty()) return grant.id
+                  val rel = segs.joinToString("/")
+                  return if (grant.id.endsWith(":")) "${grant.id}$rel" else "${grant.id}/$rel"
+              }
+
+              private fun rootNode(grant: Grant, useIndex: Boolean): Node {
                   val key = Pair(grant.uri, grant.id)
                   if (useIndex) {
                       val now = nowMs()
@@ -224,31 +395,43 @@ jobs:
                           }
                       }
                   }
-                  val live = node(grant, DocumentsContract.buildDocumentUriUsingTree(grant.uri, grant.id))
-                      ?: throw SafFailure(5, "Authorized root is unavailable: ${grant.uri.authority}")
-                  synchronized(grantLock) {
-                      rootNodes[key] = Pair(nowMs(), live)
+                  synchronized(grantFetchLock) {
+                      if (useIndex) {
+                          val now = nowMs()
+                          synchronized(grantLock) {
+                              val cached = rootNodes[key]
+                              if (cached != null && now - cached.first in 0 until 60_000) {
+                                  return cached.second
+                              }
+                          }
+                      }
+                      val live = node(grant, DocumentsContract.buildDocumentUriUsingTree(grant.uri, grant.id))
+                          ?: throw SafFailure(5, "Authorized root is unavailable: ${grant.uri.authority}")
+                      synchronized(grantLock) {
+                          rootNodes[key] = Pair(nowMs(), live)
+                      }
+                      return live
                   }
-                  return live
               }
 
               private fun resolve(grant: Grant, path: String, useIndex: Boolean = false): Node? {
                   var current = rootNode(grant, useIndex)
                   for (name in parts(grant, path)) {
                       if (!useIndex) {
-                          current = children(grant, current).singleOrNull { it.name == name } ?: return null
+                          current = childrenMap(grant, current, useCache = false)[name] ?: return null
                           continue
                       }
-                      val cachedNames = directoryIndexes.find(indexKey(grant, current))
-                      val names = cachedNames ?: children(grant, current).associateBy { it.name }
+                      val key = indexKey(grant, current)
+                      val cachedNames = directoryIndexes.find(key)
+                      val names = cachedNames ?: childrenMap(grant, current, useCache = true)
                       val indexed = names[name]
                       if (indexed != null) {
                           current = indexed
                           continue
                       }
                       if (cachedNames == null) return null
-                      invalidateCaches()
-                      current = children(grant, current).singleOrNull { it.name == name } ?: return null
+                      directoryIndexes.evict(key)
+                      current = childrenMap(grant, current, useCache = false)[name] ?: return null
                   }
                   return current
               }""",
@@ -261,21 +444,35 @@ jobs:
                   try { return action() } finally { directoryIndexes.invalidate() }
               }""",
               """    private inline fun <T> mutation(action: () -> T): T {
-                  invalidateCaches()
-                  try { return action() } finally { invalidateCaches() }
+                  invalidateDirectoryCaches()
+                  try { return action() } finally { invalidateDirectoryCaches() }
               }""",
           )
 
           replace_once(
               "packages/venera_saf/android/src/main/kotlin/com/cyrilpeng/venera_saf/SafDocuments.kt",
-              """                    "list" -> JSONObject().put("entries", JSONArray(children(root, required(root, path, useIndex = true)).map {
+              """                    "stat" -> resolve(root, path, useIndex = true)?.json(path)
+                                  ?: JSONObject().put("type", "notFound").put("size", -1)
+                              "parent" -> JSONObject().put("path", parentPath(root, path))
+                              "list" -> JSONObject().put("entries", JSONArray(children(root, required(root, path, useIndex = true)).map {
                                   it.json(path + "/" + it.name)
                               }))""",
-              """                    "list" -> {
+              """                    "stat" -> {
+                                  val found = resolve(root, path, useIndex = true)
+                                  val checked = if (found != null && !found.directory && found.size <= 0) {
+                                      try { node(root, found.uri) ?: found } catch (_: Exception) { found }
+                                  } else {
+                                      found
+                                  }
+                                  checked?.json(path) ?: JSONObject().put("type", "notFound").put("size", -1)
+                              }
+                              "parent" -> JSONObject().put("path", parentPath(root, path))
+                              "list" -> {
                                   val entries = try {
-                                      children(root, required(root, path, useIndex = true))
-                                  } catch (_: Exception) {
-                                      invalidateCaches()
+                                      childrenMap(root, required(root, path, useIndex = true), useCache = true).values
+                                  } catch (error: Exception) {
+                                      if (error is SafFailure && error.code in setOf(2, 20, 21, 22)) throw error
+                                      invalidateAllCaches()
                                       val freshRoot = grant(path, fresh = true)
                                       requireAccess(freshRoot)
                                       children(freshRoot, required(freshRoot, path, useIndex = false))
@@ -307,21 +504,41 @@ jobs:
                   val path = validPath(String(pathBytes, Charsets.UTF_8))
                   if (mode !in 0..4) throw SafFailure(22, "Invalid file mode")
                   val descriptor = if (mode == 0) {
-                      try {
-                          val root = grant(path)
-                          requireAccess(root, write = false, read = true)
+                      val root = grant(path)
+                      requireAccess(root, write = false, read = true)
+                      var fastDescriptor: ParcelFileDescriptor? = null
+                      val directId = if (path != root.path) directDocumentId(root, path) else null
+                      if (directId != null) {
+                          val directUri = DocumentsContract.buildDocumentUriUsingTree(root.uri, directId)
+                          val candidate = try { io.openFileDescriptor(directUri, "r") } catch (_: Exception) { null }
+                          if (candidate != null) {
+                              val isDir = try {
+                                  OsConstants.S_ISDIR(Os.fstat(candidate.fileDescriptor).st_mode)
+                              } catch (_: Exception) {
+                                  false
+                              }
+                              if (isDir) {
+                                  try { candidate.close() } catch (_: Exception) {}
+                                  throw SafFailure(21, "Cannot open a directory as a file")
+                              }
+                              fastDescriptor = candidate
+                          }
+                      }
+                      fastDescriptor ?: run {
                           val document = required(root, path, useIndex = true)
                           if (document.directory) throw SafFailure(21, "Cannot open a directory as a file")
-                          io.openFileDescriptor(document.uri, "r")
-                              ?: throw SafFailure(5, "Provider did not return a file descriptor")
-                      } catch (_: Exception) {
-                          invalidateCaches()
-                          val freshRoot = grant(path, fresh = true)
-                          requireAccess(freshRoot, write = false, read = true)
-                          val freshDoc = required(freshRoot, path, useIndex = false)
-                          if (freshDoc.directory) throw SafFailure(21, "Cannot open a directory as a file")
-                          io.openFileDescriptor(freshDoc.uri, "r")
-                              ?: throw SafFailure(5, "Provider did not return a file descriptor")
+                          try {
+                              io.openFileDescriptor(document.uri, "r")
+                                  ?: throw SafFailure(5, "Provider did not return a file descriptor")
+                          } catch (_: Exception) {
+                              invalidateAllCaches()
+                              val freshRoot = grant(path, fresh = true)
+                              requireAccess(freshRoot, write = false, read = true)
+                              val freshDoc = required(freshRoot, path, useIndex = false)
+                              if (freshDoc.directory) throw SafFailure(21, "Cannot open a directory as a file")
+                              io.openFileDescriptor(freshDoc.uri, "r")
+                                  ?: throw SafFailure(5, "Provider did not return a file descriptor")
+                          }
                       }
                   } else {
                       val root = grant(path, fresh = true)
@@ -337,67 +554,196 @@ jobs:
                   }""",
           )
 
-          # 3. SAF Worker 改为 4 Isolate 并发池 + 512KB 读取块
+          # 3. native_bridge.cpp: 线程局部持久化 JNIEnv*（消除每次 FFI 的 Attach/DetachCurrentThread）+ 无锁 api_snapshot 快路径
+          replace_once(
+              "packages/venera_saf/src/native_bridge.cpp",
+              "#include <jni.h>",
+              "#include <jni.h>\n#include <pthread.h>",
+          )
+
+          replace_once(
+              "packages/venera_saf/src/native_bridge.cpp",
+              """struct Environment {
+            JavaVM *vm = runtime_vm.load(std::memory_order_acquire);
+            JNIEnv *env = nullptr;
+            bool attached = false;
+            Environment() {
+              if (!vm) return;
+              const jint result = vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
+              if (result == JNI_EDETACHED) {
+                attached = vm->AttachCurrentThread(&env, nullptr) == JNI_OK;
+                if (!attached) env = nullptr;
+              } else if (result != JNI_OK) {
+                env = nullptr;
+              }
+            }
+            ~Environment() { if (attached) vm->DetachCurrentThread(); }
+          };""",
+              """pthread_key_t jni_env_key;
+          pthread_once_t jni_env_key_once = PTHREAD_ONCE_INIT;
+
+          void detach_jni_thread(void *value) {
+            if (!value) return;
+            if (auto *vm = runtime_vm.load(std::memory_order_acquire)) {
+              vm->DetachCurrentThread();
+            }
+          }
+
+          void create_jni_env_key() {
+            pthread_key_create(&jni_env_key, detach_jni_thread);
+          }
+
+          struct Environment {
+            JNIEnv *env = nullptr;
+            Environment() {
+              auto *vm = runtime_vm.load(std::memory_order_acquire);
+              if (!vm) return;
+              const jint result = vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
+              if (result == JNI_EDETACHED) {
+                if (vm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
+                  pthread_once(&jni_env_key_once, create_jni_env_key);
+                  pthread_setspecific(jni_env_key, env);
+                } else {
+                  env = nullptr;
+                }
+              } else if (result != JNI_OK) {
+                env = nullptr;
+              }
+            }
+          };""",
+          )
+
+          replace_once(
+              "packages/venera_saf/src/native_bridge.cpp",
+              """jmethodID get_fd_method = nullptr;
+          jmethodID close_method = nullptr;
+          jmethodID check_method = nullptr;
+          Api api_snapshot() {
+            std::lock_guard<std::mutex> lock(api_mutex);
+            return {api_class, metadata_method, open_method, get_fd_method, close_method, check_method};
+          }""",
+              """jmethodID get_fd_method = nullptr;
+          jmethodID close_method = nullptr;
+          jmethodID check_method = nullptr;
+          std::atomic<bool> api_ready{false};
+          Api api_snapshot() {
+            if (api_ready.load(std::memory_order_acquire)) {
+              return {api_class, metadata_method, open_method, get_fd_method, close_method, check_method};
+            }
+            std::lock_guard<std::mutex> lock(api_mutex);
+            return {api_class, metadata_method, open_method, get_fd_method, close_method, check_method};
+          }""",
+          )
+
+          replace_once(
+              "packages/venera_saf/src/native_bridge.cpp",
+              """  close_method = close;
+            check_method = check;
+          } catch (...) {}""",
+              """  close_method = close;
+            check_method = check;
+            api_ready.store(true, std::memory_order_release);
+          } catch (...) {}""",
+          )
+
+          # 4. worker.dart: 动态 4-Isolate 工作窃取中央队列（消除队头阻塞）+ TransferableTypedData 零拷贝回传大图
+          replace_once(
+              "packages/venera_saf/lib/src/worker.dart",
+              """import 'dart:async';
+          import 'dart:io';
+          import 'dart:isolate';""",
+              """import 'dart:async';
+          import 'dart:collection';
+          import 'dart:io';
+          import 'dart:isolate';
+          import 'dart:typed_data';""",
+          )
+
           replace_once(
               "packages/venera_saf/lib/src/worker.dart",
               """class SAFTaskWorker {
             factory SAFTaskWorker() => _instance;
             SAFTaskWorker._();
             static final _instance = SAFTaskWorker._();""",
-              """class SAFTaskWorker {
+              """class _QueuedSafTask {
+            _QueuedSafTask(this.function, this.args, this.completer);
+            final Function function;
+            final List<dynamic> args;
+            final Completer<dynamic> completer;
+          }
+
+          class SAFTaskWorker {
             factory SAFTaskWorker() => _instance;
             SAFTaskWorker._();
             static final _instance = SAFTaskWorker._();
             static const _poolSize = 4;
 
             final _slots = <_SafWorkerSlot>[];
-            final _loads = <int>[];
+            final _busy = <bool>[];
+            final _queue = Queue<_QueuedSafTask>();
             Future<void>? _disposing;
 
             Future<void> init() async {
               if (_disposing != null) await _disposing;
               if (_slots.isEmpty) {
                 _slots.add(_SafWorkerSlot());
-                _loads.add(0);
+                _busy.add(false);
               }
               await _slots.first.init();
             }
 
-            int _pickSlotIndex() {
-              for (var i = 0; i < _slots.length; i++) {
-                if (_loads[i] == 0) return i;
-              }
-              if (_slots.length < _poolSize) {
-                _slots.add(_SafWorkerSlot());
-                _loads.add(0);
-                return _slots.length - 1;
-              }
-              var best = 0;
-              for (var i = 1; i < _slots.length; i++) {
-                if (_loads[i] < _loads[best]) best = i;
-              }
-              return best;
-            }
-
             Future<T> runTask<T>(Function function, List<dynamic> args) async {
               if (_disposing != null) throw StateError('SAF worker is closing');
-              final index = _pickSlotIndex();
-              final slot = _slots[index];
-              _loads[index]++;
-              try {
-                return await slot.runTask<T>(function, args);
-              } finally {
-                if (index < _loads.length && identical(_slots[index], slot)) {
-                  _loads[index]--;
+              final completer = Completer<dynamic>();
+              _queue.add(_QueuedSafTask(function, args, completer));
+              _pump();
+              return (await completer.future) as T;
+            }
+
+            void _pump() {
+              while (_queue.isNotEmpty && _disposing == null) {
+                var index = _busy.indexOf(false);
+                if (index < 0) {
+                  if (_slots.length < _poolSize) {
+                    index = _slots.length;
+                    _slots.add(_SafWorkerSlot());
+                    _busy.add(false);
+                  } else {
+                    return;
+                  }
                 }
+                final task = _queue.removeFirst();
+                final slot = _slots[index];
+                _busy[index] = true;
+                slot.runTask<dynamic>(task.function, task.args).then(
+                  (value) {
+                    if (!task.completer.isCompleted) task.completer.complete(value);
+                  },
+                  onError: (Object error, StackTrace stack) {
+                    if (!task.completer.isCompleted) {
+                      task.completer.completeError(error, stack);
+                    }
+                  },
+                ).whenComplete(() {
+                  if (index < _busy.length && identical(_slots[index], slot)) {
+                    _busy[index] = false;
+                  }
+                  _pump();
+                });
               }
             }
 
-            Future<void> dispose() => _disposing ??= Future.wait(
-              _slots.map((slot) => slot.dispose()),
-            ).whenComplete(() {
+            Future<void> dispose() => _disposing ??= () async {
+              while (_queue.isNotEmpty) {
+                final task = _queue.removeFirst();
+                if (!task.completer.isCompleted) {
+                  task.completer.completeError(StateError('SAF worker is closing'));
+                }
+              }
+              await Future.wait(_slots.map((slot) => slot.dispose()));
+            }().whenComplete(() {
               _slots.clear();
-              _loads.clear();
+              _busy.clear();
               _disposing = null;
             });
           }
@@ -406,12 +752,124 @@ jobs:
           )
 
           replace_once(
+              "packages/venera_saf/lib/src/worker.dart",
+              """        if (message[0] == 'result') {
+                    pending.complete(message[2]);
+                  } else if (message[0] == 'error') {""",
+              """        if (message[0] == 'result') {
+                    pending.complete(message[2]);
+                  } else if (message[0] == 'bytes') {
+                    pending.complete(
+                      (message[2] as TransferableTypedData).materialize().asUint8List(),
+                    );
+                  } else if (message[0] == 'error') {""",
+          )
+
+          replace_once(
+              "packages/venera_saf/lib/src/worker.dart",
+              """        } else {
+                    events.send(['result', id, result]);
+                  }""",
+              """        } else if (result is Uint8List && result.length >= 4096) {
+                    events.send(['bytes', id, TransferableTypedData.fromList([result])]);
+                  } else {
+                    events.send(['result', id, result]);
+                  }""",
+          )
+
+          # 5. entities.dart: 非递归 list/listSync 跳过多余的 stat IPC（列目录耗时直接减半）+ 512KB 读取块
+          replace_once(
+              "packages/venera_saf/lib/src/entities.dart",
+              """    visit(this, {
+                safBackend.invoke(request('stat'))['identity'] as String? ?? path,
+              });""",
+              """    visit(
+                this,
+                recursive
+                    ? {safBackend.invoke(request('stat'))['identity'] as String? ?? path}
+                    : const <String>{},
+              );""",
+          )
+
+          replace_once(
+              "packages/venera_saf/lib/src/entities.dart",
+              """  @override
+            Stream<FileSystemEntity> list({
+              bool recursive = false,
+              bool followLinks = true,
+            }) async* {
+              final identity =
+                  (await safBackend.invokeAsync(request('stat')))['identity']
+                      as String? ??
+                  path;
+              yield* _listRecursive(recursive, {identity});
+            }""",
+              """  @override
+            Stream<FileSystemEntity> list({
+              bool recursive = false,
+              bool followLinks = true,
+            }) async* {
+              if (!recursive) {
+                yield* _listRecursive(false, const <String>{});
+                return;
+              }
+              final identity =
+                  (await safBackend.invokeAsync(request('stat')))['identity']
+                      as String? ??
+                  path;
+              yield* _listRecursive(true, {identity});
+            }""",
+          )
+
+          replace_once(
               "packages/venera_saf/lib/src/entities.dart",
               "        final chunk = file.readSync(64 * 1024);",
               "        final chunk = file.readSync(512 * 1024);",
           )
 
-          # 4. 阅读器读本地图去掉多余的 exists() 和 length()，3次SAF解析降为1次
+          replace_once(
+              "packages/venera_saf/lib/src/entities.dart",
+              """        final count = end == null || end - position > 64 * 1024
+                      ? 64 * 1024
+                      : end - position;""",
+              """        final count = end == null || end - position > 512 * 1024
+                      ? 512 * 1024
+                      : end - position;""",
+          )
+
+          replace_once(
+              "packages/venera_saf/lib/src/entities.dart",
+              "        final bytes = input.readSync(64 * 1024);",
+              "        final bytes = input.readSync(512 * 1024);",
+          )
+
+          # =====================================================================
+          # 二、阅读器图片管线 & 120Hz 瀑布流丝滑渲染
+          # =====================================================================
+
+          # 6. reader_image.dart: 去掉多余 exists/length + 4路可取消信号量（快滑立刻丢弃过期页）+ 跳过 ENOENT/EISDIR/EACCES 无效重试
+          replace_once(
+              "lib/foundation/image_provider/reader_image.dart",
+              "import 'dart:async' show Future;",
+              "import 'dart:async' show Completer, Future;\nimport 'dart:collection';",
+          )
+
+          replace_once(
+              "lib/foundation/image_provider/reader_image.dart",
+              "import 'base_image_provider.dart';",
+              "import 'base_image_provider.dart';\nimport 'image_provider_lifecycle.dart';",
+          )
+
+          replace_once(
+              "lib/foundation/image_provider/reader_image.dart",
+              """  @protected
+            File createLocalFile(String path) => File(path);""",
+              """  static final _localReadSlots = _ReaderLoadSemaphore(4);
+
+            @protected
+            File createLocalFile(String path) => File(path);""",
+          )
+
           replace_once(
               "lib/foundation/image_provider/reader_image.dart",
               """      if (imageKey.startsWith('file://')) {
@@ -433,36 +891,639 @@ jobs:
               """      if (imageKey.startsWith('file://')) {
                   final file = createLocalFile(imageKey.substring(7));
                   final cancelSignal = BaseImageProvider.cancelSignalOf(checkStop);
-                  for (var attempt = 0; ; attempt++) {
-                    checkStop();
-                    try {
-                      final data = await file.readAsBytes();
+                  imageBytes = await _localReadSlots.run(() async {
+                    for (var attempt = 0; ; attempt++) {
                       checkStop();
-                      if (data.isEmpty) {
-                        throw FileSystemException('Empty file read', file.path);
+                      try {
+                        final data = await file.readAsBytes();
+                        checkStop();
+                        if (data.isEmpty) {
+                          throw FileSystemException('Empty file read', file.path);
+                        }
+                        return data;
+                      } on FileSystemException catch (e) {
+                        final code = e.osError?.errorCode;
+                        if (code == 2 || code == 13 || code == 21 ||
+                            attempt >= 2 ||
+                            !BaseImageProvider.canRetryAfterFailure(checkStop)) {
+                          rethrow;
+                        }
+                        final delay = Future<void>.delayed(
+                          Duration(milliseconds: 150 * (attempt + 1)),
+                        );
+                        await Future.any([delay, cancelSignal]);
+                        checkStop();
                       }
-                      imageBytes = data;
-                      break;
-                    } on FileSystemException {
-                      if (attempt >= 2 ||
-                          !BaseImageProvider.canRetryAfterFailure(checkStop)) {
-                        rethrow;
-                      }
-                      final delay = Future<void>.delayed(
-                        Duration(milliseconds: 150 * (attempt + 1)),
-                      );
-                      await Future.any([delay, cancelSignal]);
-                      checkStop();
                     }
-                  }
+                  }, cancelSignal: cancelSignal);
                 }""",
           )
 
-          # 5. 本地列表封面缩略解码（最大边480px，降8~10倍内存）+ 去掉多余 exists()
+          replace_once(
+              "lib/foundation/image_provider/reader_image.dart",
+              """  @override
+            String get key =>
+                "$imageKey@$sourceKey@$cid@$eid@$enableResize${decodePixelBudget == null ? '' : '@tv:$decodePixelBudget'}";
+          }""",
+              """  @override
+            String get key =>
+                "$imageKey@$sourceKey@$cid@$eid@$enableResize${decodePixelBudget == null ? '' : '@tv:$decodePixelBudget'}";
+          }
+
+          class _ReaderLoadSemaphore {
+            _ReaderLoadSemaphore(this.maxConcurrent);
+            final int maxConcurrent;
+            int _active = 0;
+            final _waiters = Queue<Completer<bool>>();
+
+            Future<T> run<T>(
+              Future<T> Function() task, {
+              Future<void>? cancelSignal,
+            }) async {
+              if (!await _acquire(cancelSignal)) {
+                throw const ImageProviderLoadCancelled();
+              }
+              try {
+                return await task();
+              } finally {
+                _release();
+              }
+            }
+
+            Future<bool> _acquire(Future<void>? cancelSignal) {
+              if (_active < maxConcurrent) {
+                _active++;
+                return Future.value(true);
+              }
+              final completer = Completer<bool>();
+              _waiters.add(completer);
+              cancelSignal?.then((_) {
+                if (_waiters.remove(completer)) completer.complete(false);
+              });
+              return completer.future;
+            }
+
+            void _release() {
+              if (_waiters.isNotEmpty) {
+                _waiters.removeFirst().complete(true);
+                return;
+              }
+              _active--;
+            }
+          }""",
+          )
+
+          # 7. base_image_provider.dart & gallery_view.dart: 修复长条漫/跨页图绕过缩放限制导致的 GPU 纹理掉帧 + 翻页模式启用缩放
+          replace_once(
+              "lib/foundation/image_provider/base_image_provider.dart",
+              """    // ignore too wide or too tall image
+              final imageRatio = width / height;
+              if (imageRatio > 2 || imageRatio < 0.5) {
+                return TargetImageSize(width: width, height: height);
+              }
+              // resize if too large
+              if (width * height > maxImagePixel) {
+                final ratio = sqrt(maxImagePixel / (width * height));
+                return TargetImageSize(
+                  width: (width * ratio).round(),
+                  height: (height * ratio).round(),
+                );
+              }
+              return TargetImageSize(width: width, height: height);""",
+              """    const int maxEdge = 8192;
+              const int maxStripMinorAxis = 1440;
+              final imageRatio = width / height;
+              if (imageRatio < 0.5) {
+                var scale = 1.0;
+                if (width > maxStripMinorAxis) {
+                  scale = maxStripMinorAxis / width;
+                }
+                if (height * scale > maxEdge) {
+                  scale = maxEdge / height;
+                }
+                if (scale < 1.0) {
+                  final w = (width * scale).round();
+                  final h = (height * scale).round();
+                  return TargetImageSize(width: w < 1 ? 1 : w, height: h < 1 ? 1 : h);
+                }
+                return TargetImageSize(width: width, height: height);
+              }
+              if (imageRatio > 2) {
+                var scale = 1.0;
+                if (height > maxStripMinorAxis) {
+                  scale = maxStripMinorAxis / height;
+                }
+                if (width * scale > maxEdge) {
+                  scale = maxEdge / width;
+                }
+                if (scale < 1.0) {
+                  final w = (width * scale).round();
+                  final h = (height * scale).round();
+                  return TargetImageSize(width: w < 1 ? 1 : w, height: h < 1 ? 1 : h);
+                }
+                return TargetImageSize(width: width, height: height);
+              }
+              // resize if too large
+              if (width * height > maxImagePixel || width > maxEdge || height > maxEdge) {
+                var ratio = width * height > maxImagePixel
+                    ? sqrt(maxImagePixel / (width * height))
+                    : 1.0;
+                final maxDim = width > height ? width : height;
+                if (maxDim * ratio > maxEdge) {
+                  ratio = maxEdge / maxDim;
+                }
+                final w = (width * ratio).round();
+                final h = (height * ratio).round();
+                return TargetImageSize(width: w < 1 ? 1 : w, height: h < 1 ? 1 : h);
+              }
+              return TargetImageSize(width: width, height: height);""",
+          )
+
+          replace_once(
+              "lib/features/reader/gallery_view.dart",
+              """  ReaderImageProvider _imageProvider(String key) => ReaderImageProvider(
+              key,
+              data.sourceKey,
+              data.comicId,
+              data.chapterId,
+              page,
+              diagnostics: widget.imageWork.diagnostics,
+              decodePixelBudget: data.decodePixelBudget,
+            );""",
+              """  ReaderImageProvider _imageProvider(String key) => ReaderImageProvider(
+              key,
+              data.sourceKey,
+              data.comicId,
+              data.chapterId,
+              page,
+              enableResize: true,
+              diagnostics: widget.imageWork.diagnostics,
+              decodePixelBudget: data.decodePixelBudget,
+            );""",
+          )
+
+          # 8. comic_image.dart: 稳定 imageKey 维度 LRU 缓存（重开漫画 0 跳动 + 防内存泄漏）+ 合理占位高度
+          replace_once(
+              "lib/features/reader/comic_image.dart",
+              "import 'dart:math' as math;",
+              "import 'dart:collection';\nimport 'dart:math' as math;",
+          )
+
+          replace_once(
+              "lib/features/reader/comic_image.dart",
+              "import 'image_dimensions.dart';",
+              "import 'package:venera_next/foundation/image_provider/base_image_provider.dart';\nimport 'display_image_provider.dart';\nimport 'image_dimensions.dart';",
+          )
+
+          replace_once(
+              "lib/features/reader/comic_image.dart",
+              """  static final Map<int, Size> _cache = {};
+
+            static void clear() => _cache.clear();""",
+              """  static const int _maxDimensionCacheEntries = 2000;
+            static final LinkedHashMap<Object, Size> _cache = LinkedHashMap<Object, Size>();
+
+            static Object _dimensionCacheKey(ImageProvider provider) {
+              if (provider is ReaderDisplayImageProvider) return provider.image.key;
+              if (provider is BaseImageProvider) return provider.key;
+              return provider.hashCode;
+            }
+
+            static void _rememberDimension(Object key, Size size) {
+              _cache.remove(key);
+              _cache[key] = size;
+              while (_cache.length > _maxDimensionCacheEntries) {
+                _cache.remove(_cache.keys.first);
+              }
+            }
+
+            static void clear() => _cache.clear();""",
+          )
+
+          replace_once(
+              "lib/features/reader/comic_image.dart",
+              """        if (_imageInfo != null) {
+                    // Record the height and the width of the image
+                    _cache[widget.image.hashCode] = Size(
+                      _imageInfo!.image.width.toDouble(),
+                      _imageInfo!.image.height.toDouble(),
+                    );
+                  }
+
+                  Size? cacheSize = _cache[widget.image.hashCode];""",
+              """        final dimKey = _dimensionCacheKey(widget.image);
+                  if (_imageInfo != null) {
+                    // Record the height and the width of the image
+                    _rememberDimension(
+                      dimKey,
+                      Size(
+                        _imageInfo!.image.width.toDouble(),
+                        _imageInfo!.image.height.toDouble(),
+                      ),
+                    );
+                  }
+
+                  Size? cacheSize = _cache[dimKey];""",
+          )
+
+          replace_once(
+              "lib/features/reader/comic_image.dart",
+              """        } else {
+                    if (width == double.infinity) {
+                      width = constrains.maxWidth;
+                      height = 300;
+                    } else if (height == double.infinity) {
+                      height = constrains.maxHeight;
+                      width = 300;
+                    }
+                  }""",
+              """        } else {
+                    if (width == double.infinity) {
+                      width = constrains.maxWidth;
+                      height = constrains.maxWidth.isFinite && constrains.maxWidth > 0
+                          ? constrains.maxWidth * 1.4
+                          : 300.0;
+                    } else if (height == double.infinity) {
+                      height = constrains.maxHeight;
+                      width = constrains.maxHeight.isFinite && constrains.maxHeight > 0
+                          ? constrains.maxHeight * 0.72
+                          : 300.0;
+                    }
+                  }""",
+          )
+
+          # 9. continuous_view.dart & continuous_scroll.dart & chapter_navigation.dart:
+          #    - 瀑布流接入 ReaderImagePrecache（本地/网络双向解码预加载，彻底打破快滑延迟）
+          #    - minCacheExtent 1.0 屏缓冲区 + FilterQuality.low 消除首帧 GPU Mipmap 掉帧尖峰
+          #    - 消除每帧 120Hz onFloatingButton(0) -> listEquals 分配风暴
+          #    - 消除每帧重复 syncPosition()
+          replace_once(
+              "lib/features/reader/continuous_view.dart",
+              "import 'image_read.dart';",
+              "import 'image_precache.dart';\nimport 'image_read.dart';",
+          )
+
+          replace_once(
+              "lib/features/reader/continuous_view.dart",
+              "  late var _imageDownloads = ReaderImageDownloads(work: widget.imageWork);",
+              """  late var _imageDownloads = ReaderImageDownloads(work: widget.imageWork);
+            late var _imagePrecache = ReaderImagePrecache(
+              work: widget.imageWork,
+              maximumConcurrent: 2,
+            );
+            ImageConfiguration? _precacheConfiguration;
+            int? _lastPrecacheAnchor;
+            int? _lastPrecacheFlowCount;""",
+          )
+
+          replace_once(
+              "lib/features/reader/continuous_view.dart",
+              """    _initialCacheTimer = Timer(
+                const Duration(milliseconds: 100),
+                () => cacheImages(currentPage),
+              );
+              super.initState();
+            }""",
+              """    _initialCacheTimer = Timer(
+                const Duration(milliseconds: 50),
+                () => cacheImages(currentPage),
+              );
+              super.initState();
+            }
+
+            @override
+            void didChangeDependencies() {
+              super.didChangeDependencies();
+              _precacheConfiguration = createLocalImageConfiguration(context);
+              _scheduleDecodedPrecache(currentPage);
+            }""",
+          )
+
+          replace_once(
+              "lib/features/reader/continuous_view.dart",
+              """      unawaited(_imageDownloads.dispose());
+                _imageDownloads = ReaderImageDownloads(work: widget.imageWork);""",
+              """      unawaited(_imageDownloads.dispose());
+                _imageDownloads = ReaderImageDownloads(work: widget.imageWork);
+                unawaited(_imagePrecache.dispose());
+                _imagePrecache = ReaderImagePrecache(
+                  work: widget.imageWork,
+                  maximumConcurrent: 2,
+                );
+                _lastPrecacheAnchor = null;
+                _lastPrecacheFlowCount = null;""",
+          )
+
+          replace_once(
+              "lib/features/reader/continuous_view.dart",
+              """    unawaited(_waterfall.dispose());
+              unawaited(_imageDownloads.dispose());""",
+              """    unawaited(_waterfall.dispose());
+              unawaited(_imageDownloads.dispose());
+              unawaited(_imagePrecache.dispose());""",
+          )
+
+          replace_once(
+              "lib/features/reader/continuous_view.dart",
+              """  void cacheImages(int current) {
+              if (!mounted) return;
+              for (int i = current + 1; i <= current + preCacheCount; i++) {""",
+              """  ReaderImageProvider _imageProviderForRef(WaterfallImageRef imageRef) =>
+                ReaderImageProvider(
+                  imageRef.imageKey,
+                  data.sourceKey,
+                  data.comicId,
+                  imageRef.position.chapterId,
+                  imageRef.position.imageNumber,
+                  enableResize: true,
+                  diagnostics: widget.imageWork.diagnostics,
+                  decodePixelBudget: data.decodePixelBudget,
+                );
+
+            void _scheduleDecodedPrecache(int anchor) {
+              final config = _precacheConfiguration;
+              if (_disposed || !mounted || config == null) return;
+              if (_lastPrecacheAnchor == anchor &&
+                  _lastPrecacheFlowCount == _flowImageCount) {
+                return;
+              }
+              _lastPrecacheAnchor = anchor;
+              _lastPrecacheFlowCount = _flowImageCount;
+              final aheadCount = preCacheCount <= 0 ? 2 : math.min(preCacheCount, 3);
+              final decoded = <ReaderImageProvider>[];
+              final retained = <ReaderImageProvider>[];
+              final currentRef = _imageRefAt(anchor);
+              if (currentRef != null) retained.add(_imageProviderForRef(currentRef));
+              for (int i = anchor + 1; i <= anchor + aheadCount; i++) {
+                final ref = _imageRefAt(i);
+                if (ref != null) decoded.add(_imageProviderForRef(ref));
+              }
+              _imagePrecache.replace(decoded, config, retain: retained);
+            }
+
+            void cacheImages(int current) {
+              if (!mounted) return;
+              _scheduleDecodedPrecache(current);
+              for (int i = current + 1; i <= current + preCacheCount; i++) {""",
+          )
+
+          replace_once(
+              "lib/features/reader/continuous_view.dart",
+              "        filterQuality: FilterQuality.medium,",
+              "        filterQuality: FilterQuality.low,",
+          )
+
+          replace_once(
+              "lib/features/reader/continuous_view.dart",
+              """        if (notification is ScrollUpdateNotification &&
+                      (scale - 1).abs() < 0.05) {""",
+              """        if (notification is ScrollUpdateNotification &&
+                      !crossChapter &&
+                      (scale - 1).abs() < 0.05) {""",
+          )
+
+          replace_once(
+              "lib/features/reader/continuous_view.dart",
+              """          } else {
+                      this.widget.onFloatingButton(0);
+                      if (prepareToPrevChapter || prepareToNextChapter) {
+                        jumpToPrevChapter = false;
+                        jumpToNextChapter = false;
+                        setState(() {
+                          prepareToPrevChapter = false;
+                          prepareToNextChapter = false;
+                        });
+                      }
+                    }""",
+              """          } else {
+                      if (prepareToPrevChapter || prepareToNextChapter) {
+                        this.widget.onFloatingButton(0);
+                        jumpToPrevChapter = false;
+                        jumpToNextChapter = false;
+                        setState(() {
+                          prepareToPrevChapter = false;
+                          prepareToNextChapter = false;
+                        });
+                      }
+                    }""",
+          )
+
+          replace_once(
+              "lib/features/reader/continuous_view.dart",
+              """    Widget widget = ScrollablePositionedList.builder(
+                initialScrollIndex: currentPage,
+                itemScrollController: itemScrollController,
+                itemPositionsListener: itemPositionsListener,
+                itemCount: _flowItemCount,
+                addSemanticIndexes: false,
+                scrollDirection: data.vertical ? Axis.vertical : Axis.horizontal,""",
+              """    final cacheSpan = data.vertical
+                  ? this.widget.readerSize().height
+                  : this.widget.readerSize().width;
+              Widget widget = ScrollablePositionedList.builder(
+                initialScrollIndex: currentPage,
+                itemScrollController: itemScrollController,
+                itemPositionsListener: itemPositionsListener,
+                itemCount: _flowItemCount,
+                addSemanticIndexes: false,
+                minCacheExtent: math.max(500.0, cacheSpan.isFinite ? cacheSpan * 1.0 : 500.0),
+                scrollDirection: data.vertical ? Axis.vertical : Axis.horizontal,""",
+          )
+
+          replace_once(
+              "lib/features/reader/chapter_navigation.dart",
+              """  void report(ReaderChapterNavigationRequest? request, int direction) {
+              if (_disposed || request == null || !request.isCurrent()) return;""",
+              """  void report(ReaderChapterNavigationRequest? request, int direction) {
+              if (_disposed || request == null) return;
+              if (direction == 0 && _action == null) return;
+              if (!request.isCurrent()) return;""",
+          )
+
+          replace_once(
+              "lib/features/reader/continuous_scroll.dart",
+              """  bool _disposed = false;
+            bool _layoutChanged = false;""",
+              """  bool _disposed = false;
+            bool _layoutChanged = false;
+            bool _anchorsDirty = true;
+            Iterable<ItemPosition>? _lastSyncedItems;""",
+          )
+
+          replace_once(
+              "lib/features/reader/continuous_scroll.dart",
+              """  void resetLayoutAnchor() {
+              _layoutAnchor = null;
+              _layoutChanged = false;
+            }""",
+              """  void resetLayoutAnchor() {
+              _layoutAnchor = null;
+              _layoutChanged = false;
+              _anchorsDirty = true;
+            }""",
+          )
+
+          replace_once(
+              "lib/features/reader/continuous_scroll.dart",
+              """  void _register(_ContinuousScrollAnchorState anchor) {
+              _anchors.add(anchor);
+              _scheduleSync();
+            }
+
+            void _unregister(_ContinuousScrollAnchorState anchor) {
+              _anchors.remove(anchor);
+              _scheduleSync();
+            }""",
+              """  void _register(_ContinuousScrollAnchorState anchor) {
+              _anchors.add(anchor);
+              _anchorsDirty = true;
+              _scheduleSync();
+            }
+
+            void _unregister(_ContinuousScrollAnchorState anchor) {
+              _anchors.remove(anchor);
+              _anchorsDirty = true;
+              _scheduleSync();
+            }""",
+          )
+
+          replace_once(
+              "lib/features/reader/continuous_scroll.dart",
+              """  void syncPosition() {
+              if (_disposed) return;
+              final expected = {for (final item in items.value) item.index: item};""",
+              """  void syncPosition() {
+              if (_disposed) return;
+              final currentItems = items.value;
+              if (!_anchorsDirty && identical(currentItems, _lastSyncedItems)) return;
+              _anchorsDirty = false;
+              _lastSyncedItems = currentItems;
+              final expected = {for (final item in currentItems) item.index: item};""",
+          )
+
+          # 10. scaffold.dart & reader_page.dart & status_polling.dart:
+          #     - 隐藏菜单时不查收藏数据库，本地漫画直接短路
+          #     - 阅读器内容与页码/状态栏加 RepaintBoundary 隔离重绘
+          #     - 电池轮询由 1 秒降至 20 秒（每分钟 Binder IPC 120 次 -> 6 次）
+          replace_once(
+              "lib/features/reader/scaffold.dart",
+              """              child: ExcludeFocus(
+                          excluding: _isOpen && TvNavigation.enabledOf(context),
+                          child: widget.child,
+                        ),""",
+              """              child: ExcludeFocus(
+                          excluding: _isOpen && TvNavigation.enabledOf(context),
+                          child: RepaintBoundary(child: widget.child),
+                        ),""",
+          )
+
+          replace_once(
+              "lib/features/reader/scaffold.dart",
+              """  Widget buildBottom() {
+              _favorites.bind(widget.createFavoriteQuery());
+              return _buildBottom();
+            }""",
+              """  Widget buildBottom() {
+              if (_isOpen) {
+                _favorites.bind(widget.createFavoriteQuery());
+              }
+              return _buildBottom();
+            }""",
+          )
+
+          replace_once(
+              "lib/features/reader/scaffold.dart",
+              """      child: IgnorePointer(
+                  child: OverflowBar(""",
+              """      child: RepaintBoundary(
+                  child: IgnorePointer(
+                    child: OverflowBar(""",
+          )
+
+          replace_once(
+              "lib/features/reader/scaffold.dart",
+              """            if (showStatus)
+                        const ReaderStatusInfo(
+                          key: ValueKey('reader-status-information'),
+                        ),
+                    ],
+                  ),
+                ),
+              );
+            }""",
+              """            if (showStatus)
+                        const ReaderStatusInfo(
+                          key: ValueKey('reader-status-information'),
+                        ),
+                    ],
+                  ),
+                ),
+                ),
+              );
+            }""",
+          )
+
+          replace_once(
+              "lib/features/reader/reader_page.dart",
+              """    if (_sessionFrozen ||
+                  currentImages == null ||
+                  currentImages.isEmpty ||
+                  isOnChapterCommentsPage) {
+                return null;
+              }""",
+              """    if (_sessionFrozen ||
+                  currentImages == null ||
+                  currentImages.isEmpty ||
+                  currentImages.first.startsWith('file://') ||
+                  isOnChapterCommentsPage) {
+                return null;
+              }""",
+          )
+
+          replace_once(
+              "lib/features/reader/status_polling.dart",
+              """  int _generation = 0;
+            String _time = '';""",
+              """  int _generation = 0;
+            int _tickCount = 0;
+            String _time = '';""",
+          )
+
+          replace_once(
+              "lib/features/reader/status_polling.dart",
+              """    _timer = Timer.periodic(const Duration(seconds: 1), (_) => _tick());
+              _tick();
+            }
+
+            void _tick() {
+              if (!_active || _closed) return;
+              if (_updateClock()) _onChanged?.call();
+              _sample();
+            }""",
+              """    _tickCount = 0;
+              _timer = Timer.periodic(const Duration(seconds: 1), (_) => _tick());
+              _tick();
+            }
+
+            void _tick() {
+              if (!_active || _closed) return;
+              if (_updateClock()) _onChanged?.call();
+              if (_tickCount % 20 == 0) {
+                _sample();
+              }
+              _tickCount++;
+            }""",
+          )
+
+          # =====================================================================
+          # 三、全站封面缩略解码（降 8~16 倍内存）+ 缓存命中 Bug 修复
+          # =====================================================================
+
+          # 11. local_comic_image.dart: 480px 缩略解码 + 内存缓存推断封面 + 禁用缺失封面 14 秒重试风暴 + 检查 cover 非空
           replace_once(
               "lib/features/local_comics/local_comic_image.dart",
               "import 'dart:async' show Future;",
-              "import 'dart:async' show Future;\nimport 'dart:ui' show TargetImageSize;",
+              "import 'dart:async' show Future;\nimport 'dart:collection';\nimport 'dart:ui' show TargetImageSize;",
           )
 
           replace_once(
@@ -494,7 +1555,22 @@ jobs:
               checkStop();
               return data;
             }""",
-              """  @override
+              """  static const int _maxInferredCoverCache = 512;
+            static final LinkedHashMap<String, String> _inferredCoverCache =
+                LinkedHashMap<String, String>();
+
+            static void _rememberInferredCover(String dirPath, String coverPath) {
+              _inferredCoverCache.remove(dirPath);
+              _inferredCoverCache[dirPath] = coverPath;
+              while (_inferredCoverCache.length > _maxInferredCoverCache) {
+                _inferredCoverCache.remove(_inferredCoverCache.keys.first);
+              }
+            }
+
+            @override
+            bool get retryFileSystemErrors => false;
+
+            @override
             TargetImageSize targetSizeForImage(int width, int height) {
               if (width <= 0 || height <= 0) {
                 return TargetImageSize(width: width, height: height);
@@ -515,84 +1591,1005 @@ jobs:
             @override
             Future<Uint8List> load(chunkEvents, checkStop) async {
               checkStop();
-              try {
-                final data = await coverFile.readAsBytes();
-                checkStop();
-                if (data.isNotEmpty) return data;
-              } on FileSystemException {
-                // Fall through to infer cover from comic directory.
+              if (comic.cover.trim().isNotEmpty) {
+                try {
+                  final data = await coverFile.readAsBytes();
+                  checkStop();
+                  if (data.isNotEmpty) return data;
+                } on FileSystemException {
+                  // Fall through to cached or inferred cover.
+                }
+              }
+              checkStop();
+              final cachedPath = _inferredCoverCache[comic.baseDir];
+              if (cachedPath != null) {
+                try {
+                  final data = await File(cachedPath).readAsBytes();
+                  checkStop();
+                  if (data.isNotEmpty) return data;
+                } on FileSystemException {
+                  _inferredCoverCache.remove(comic.baseDir);
+                }
               }
               checkStop();
               var dir = comicDirectory;
               final directoryExists = await dir.exists();
               checkStop();
               if (!directoryExists) {
-                throw OperationFailure.message("Error: Comic not found.");
+                throw FileSystemException("Error: Comic not found.", dir.path);
               }
               final file = await _inferCover(dir, checkStop);
               if (file == null) {
-                throw OperationFailure.message("Error: Cover not found.");
+                throw FileSystemException("Error: Cover not found.", dir.path);
               }
+              _rememberInferredCover(comic.baseDir, file.path);
               checkStop();
               var data = await file.readAsBytes();
               if (data.isEmpty) {
-                throw OperationFailure.message("Exception: Empty file(${file.path}).");
+                throw FileSystemException("Exception: Empty file.", file.path);
               }
               checkStop();
               return data;
             }""",
           )
 
-          # 6. 瀑布流/连续模式：合理占位高度（防止瞬间并发雪崩和画面跳动）+ 1.5屏预加载缓冲区
+          # 12. history_image_provider.dart: 历史记录封面 480px 缩略解码
           replace_once(
-              "lib/features/reader/comic_image.dart",
-              """        } else {
-                    if (width == double.infinity) {
-                      width = constrains.maxWidth;
-                      height = 300;
-                    } else if (height == double.infinity) {
-                      height = constrains.maxHeight;
-                      width = 300;
-                    }
-                  }""",
-              """        } else {
-                    if (width == double.infinity) {
-                      width = constrains.maxWidth;
-                      height = constrains.maxWidth.isFinite && constrains.maxWidth > 0
-                          ? constrains.maxWidth * 1.4
-                          : 300.0;
-                    } else if (height == double.infinity) {
-                      height = constrains.maxHeight;
-                      width = constrains.maxHeight.isFinite && constrains.maxHeight > 0
-                          ? constrains.maxHeight * 0.72
-                          : 300.0;
-                    }
-                  }""",
+              "lib/features/history/history_image_provider.dart",
+              "import 'dart:async' show Future, Stream, StreamController;",
+              "import 'dart:async' show Future, Stream, StreamController;\nimport 'dart:ui' show TargetImageSize;",
           )
 
           replace_once(
-              "lib/features/reader/continuous_view.dart",
-              """    Widget widget = ScrollablePositionedList.builder(
-                initialScrollIndex: currentPage,
-                itemScrollController: itemScrollController,
-                itemPositionsListener: itemPositionsListener,
-                itemCount: _flowItemCount,
-                addSemanticIndexes: false,
-                scrollDirection: data.vertical ? Axis.vertical : Axis.horizontal,""",
-              """    final cacheSpan = data.vertical
-                  ? this.widget.readerSize().height
-                  : this.widget.readerSize().width;
-              Widget widget = ScrollablePositionedList.builder(
-                initialScrollIndex: currentPage,
-                itemScrollController: itemScrollController,
-                itemPositionsListener: itemPositionsListener,
-                itemCount: _flowItemCount,
-                addSemanticIndexes: false,
-                minCacheExtent: math.max(500.0, cacheSpan.isFinite ? cacheSpan * 1.5 : 500.0),
-                scrollDirection: data.vertical ? Axis.vertical : Axis.horizontal,""",
+              "lib/features/history/history_image_provider.dart",
+              """  @override
+            Future<HistoryImageProvider> obtainKey(ImageConfiguration configuration) {""",
+              """  @override
+            TargetImageSize targetSizeForImage(int width, int height) {
+              if (width <= 0 || height <= 0) {
+                return TargetImageSize(width: width, height: height);
+              }
+              const maxEdge = 480;
+              if (width <= maxEdge && height <= maxEdge) {
+                return TargetImageSize(width: width, height: height);
+              }
+              final scale = width >= height ? maxEdge / width : maxEdge / height;
+              final targetW = (width * scale).round();
+              final targetH = (height * scale).round();
+              return TargetImageSize(
+                width: targetW < 1 ? 1 : targetW,
+                height: targetH < 1 ? 1 : targetH,
+              );
+            }
+
+            @override
+            Future<HistoryImageProvider> obtainKey(ImageConfiguration configuration) {""",
           )
 
-          print("All optimizations applied successfully!")
+          # 13. cached_image.dart + init.dart + comic_cover.dart: 收藏/发现/搜索封面支持 480px 缩略解码 + 本地收藏走 LocalComicImageProvider
+          replace_once(
+              "lib/foundation/image_provider/cached_image.dart",
+              "import 'dart:collection';",
+              "import 'dart:collection';\nimport 'dart:ui' show TargetImageSize;",
+          )
+
+          replace_once(
+              "lib/foundation/image_provider/cached_image.dart",
+              """    this.cacheKey,
+              this.onVersionMissing,
+            });""",
+              """    this.cacheKey,
+              this.onVersionMissing,
+              this.maxDecodeEdge,
+            });""",
+          )
+
+          replace_once(
+              "lib/foundation/image_provider/cached_image.dart",
+              "  final FutureOr<Uint8List?> Function()? fallback;",
+              """  final FutureOr<Uint8List?> Function()? fallback;
+
+            final int? maxDecodeEdge;
+
+            @override
+            TargetImageSize targetSizeForImage(int width, int height) {
+              final maxEdge = maxDecodeEdge;
+              if (maxEdge == null || width <= 0 || height <= 0) {
+                return super.targetSizeForImage(width, height);
+              }
+              if (width <= maxEdge && height <= maxEdge) {
+                return TargetImageSize(width: width, height: height);
+              }
+              final scale = width >= height ? maxEdge / width : maxEdge / height;
+              final targetW = (width * scale).round();
+              final targetH = (height * scale).round();
+              return TargetImageSize(
+                width: targetW < 1 ? 1 : targetW,
+                height: targetH < 1 ? 1 : targetH,
+              );
+            }""",
+          )
+
+          replace_once(
+              "lib/foundation/image_provider/cached_image.dart",
+              """  @override
+            String get key =>
+                url +
+                (sourceKey ?? "") +
+                (cid ?? "") +
+                (cacheKey == null ? '' : '@$cacheKey');""",
+              """  @override
+            String get key =>
+                url +
+                (sourceKey ?? "") +
+                (cid ?? "") +
+                (cacheKey == null ? '' : '@$cacheKey') +
+                (maxDecodeEdge == null ? '' : '@edge:$maxDecodeEdge');""",
+          )
+
+          replace_once(
+              "lib/app_runtime/init.dart",
+              """  if (comic.sourceKey == 'local') {
+              final localComic = LocalManager().find(comic.id, ComicType.local);
+              return localComic == null ? null : FileImage(localComic.coverFile);
+            }
+            return CachedImageProvider(
+              comic.cover,
+              sourceKey: comic.sourceKey,
+              cid: comic.id,
+              fallback: comic is FavoriteItem
+                  ? () => _loadLocalCoverFallback(comic.sourceKey, comic.id)
+                  : null,
+            );""",
+              """  if (comic.sourceKey == 'local') {
+              final localComic = LocalManager().find(comic.id, ComicType.local);
+              return localComic == null ? null : LocalComicImageProvider(localComic);
+            }
+            return CachedImageProvider(
+              comic.cover,
+              sourceKey: comic.sourceKey,
+              cid: comic.id,
+              maxDecodeEdge: 480,
+              fallback: comic is FavoriteItem
+                  ? () => _loadLocalCoverFallback(comic.sourceKey, comic.id)
+                  : null,
+            );""",
+          )
+
+          replace_once(
+              "lib/components/comic_cover.dart",
+              """  return CachedImageProvider(
+              snapshot.url,
+              sourceKey: identity.sourceKey,
+              cid: identity.id,
+              cacheKey: key,
+              onVersionMissing: () => manager.reportMissingVersion(identity, key),
+            );""",
+              """  return CachedImageProvider(
+              snapshot.url,
+              sourceKey: identity.sourceKey,
+              cid: identity.id,
+              cacheKey: key,
+              maxDecodeEdge: 480,
+              onVersionMissing: () => manager.reportMissingVersion(identity, key),
+            );""",
+          )
+
+          # 14. network/images.dart: 修复封面命中磁盘缓存后漏写 return 导致反复触发 JS 引擎的 Bug
+          replace_once(
+              "lib/network/images.dart",
+              """    if (cache != null) {
+                var data = await cache.readAsBytes();
+                scope.check();
+                yield ImageDownloadProgress(
+                  currentBytes: data.length,
+                  totalBytes: data.length,
+                  imageBytes: data,
+                );
+              }""",
+              """    if (cache != null) {
+                var data = await cache.readAsBytes();
+                scope.check();
+                yield ImageDownloadProgress(
+                  currentBytes: data.length,
+                  totalBytes: data.length,
+                  imageBytes: data,
+                );
+                return;
+              }""",
+          )
+
+          # =====================================================================
+          # 四、列表流畅度 & UI 去卡顿（120Hz 滑动无掉帧）
+          # =====================================================================
+
+          # 15. components/image.dart: 去掉无用的每包 setState + 内存缓存同步命中跳过 AnimatedSwitcher
+          replace_once(
+              "lib/components/image.dart",
+              """      _imageStreamListener = ImageStreamListener(
+                  _handleImageFrame,
+                  onChunk: _handleImageChunk,
+                  onError: (Object error, StackTrace? stackTrace) {""",
+              """      _imageStreamListener = ImageStreamListener(
+                  _handleImageFrame,
+                  onError: (Object error, StackTrace? stackTrace) {""",
+          )
+
+          replace_once(
+              "lib/components/image.dart",
+              """    return AnimatedSwitcher(
+                duration: const Duration(milliseconds: 200),
+                reverseDuration: const Duration(milliseconds: 200),
+                child: result,
+              );""",
+              """    if (_wasSynchronouslyLoaded && _imageInfo != null) {
+                return result;
+              }
+              return AnimatedSwitcher(
+                duration: const Duration(milliseconds: 200),
+                reverseDuration: const Duration(milliseconds: 200),
+                child: result,
+              );""",
+          )
+
+          # 16. effects.dart & appbar.dart: blur<=0 直接短路 + Android 顶栏使用轻量 shadow 替代每帧 120Hz 实时高斯模糊
+          replace_once(
+              "lib/components/effects.dart",
+              """  @override
+            Widget build(BuildContext context) {
+              return ClipRRect(""",
+              """  @override
+            Widget build(BuildContext context) {
+              if (blur <= 0) return child;
+              return ClipRRect(""",
+          )
+
+          replace_once(
+              "lib/components/appbar.dart",
+              "import 'package:venera_next/foundation/context.dart';",
+              "import 'package:venera_next/foundation/app.dart';\nimport 'package:venera_next/foundation/context.dart';",
+          )
+
+          replace_once(
+              "lib/components/appbar.dart",
+              """    if (widget.style == AppbarStyle.shadow) {
+                return Material(
+                  color: context.colorScheme.surface,
+                  elevation: _scrolledUnder ? 2 : 0,
+                  child: content,
+                );
+              }""",
+              """    if (widget.style == AppbarStyle.shadow || App.isAndroid) {
+                return Material(
+                  color: context.colorScheme.surface,
+                  elevation: _scrolledUnder ? 2 : 0,
+                  child: content,
+                );
+              }""",
+          )
+
+          replace_once(
+              "lib/components/appbar.dart",
+              "    if (style == AppbarStyle.blur) {",
+              "    if (style == AppbarStyle.blur && !App.isAndroid) {",
+          )
+
+          # 17. comic_cover.dart: 本地/禁用封面彻底跳过 WidgetsBindingObserver、滚动监听与每帧回调
+          replace_once(
+              "lib/components/comic_cover.dart",
+              """  bool _scheduled = false;
+            bool _foreground = true;
+
+            @override
+            void initState() {
+              super.initState();
+              final state = WidgetsBinding.instance.lifecycleState;
+              _foreground = state == null || state == AppLifecycleState.resumed;
+              WidgetsBinding.instance.addObserver(this);
+            }
+
+            @override
+            void didChangeDependencies() {
+              super.didChangeDependencies();
+              _unbindPositions();
+              context.visitAncestorElements((element) {
+                if (element is StatefulElement && element.state is ScrollableState) {
+                  final position = (element.state as ScrollableState).position;
+                  if (_positions.add(position)) position.addListener(_schedule);
+                }
+                return true;
+              });
+              _schedule();
+            }
+
+            @override
+            void didUpdateWidget(ComicCoverImage oldWidget) {
+              super.didUpdateWidget(oldWidget);
+              if (oldWidget._identity != widget._identity ||
+                  oldWidget.manager != widget.manager ||
+                  oldWidget.enabled != widget.enabled) {
+                _release();
+                _snapshot = null;
+              }
+              _schedule();
+            }""",
+              """  bool _scheduled = false;
+            bool _foreground = true;
+            bool _observing = false;
+
+            bool get _isInactive =>
+                !widget.enabled ||
+                widget.sourceKey == 'local' ||
+                widget.url.startsWith('file://');
+
+            @override
+            void initState() {
+              super.initState();
+              final state = WidgetsBinding.instance.lifecycleState;
+              _foreground = state == null || state == AppLifecycleState.resumed;
+              if (!_isInactive) {
+                WidgetsBinding.instance.addObserver(this);
+                _observing = true;
+              }
+            }
+
+            @override
+            void didChangeDependencies() {
+              super.didChangeDependencies();
+              _unbindPositions();
+              if (_isInactive) return;
+              context.visitAncestorElements((element) {
+                if (element is StatefulElement && element.state is ScrollableState) {
+                  final position = (element.state as ScrollableState).position;
+                  if (_positions.add(position)) position.addListener(_schedule);
+                }
+                return true;
+              });
+              _schedule();
+            }
+
+            @override
+            void didUpdateWidget(ComicCoverImage oldWidget) {
+              super.didUpdateWidget(oldWidget);
+              if (oldWidget._identity != widget._identity ||
+                  oldWidget.manager != widget.manager ||
+                  oldWidget.enabled != widget.enabled) {
+                _release();
+                _snapshot = null;
+              }
+              if (_isInactive) {
+                _unbindPositions();
+                if (_observing) {
+                  WidgetsBinding.instance.removeObserver(this);
+                  _observing = false;
+                }
+                return;
+              }
+              if (!_observing) {
+                WidgetsBinding.instance.addObserver(this);
+                _observing = true;
+              }
+              _schedule();
+            }""",
+          )
+
+          replace_once(
+              "lib/components/comic_cover.dart",
+              """  @override
+            void dispose() {
+              _release();
+              _unbindPositions();
+              WidgetsBinding.instance.removeObserver(this);
+              super.dispose();
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              _schedule();""",
+              """  @override
+            void dispose() {
+              _release();
+              _unbindPositions();
+              if (_observing) {
+                WidgetsBinding.instance.removeObserver(this);
+                _observing = false;
+              }
+              super.dispose();
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              if (!_isInactive) _schedule();""",
+          )
+
+          # 18. components/scroll.dart: 移动端跳过桌面鼠标滚轮包装层 + 列表 cacheExtent 提升至 600px
+          replace_once(
+              "lib/components/scroll.dart",
+              """        return CustomScrollView(
+                    controller: controller,
+                    physics: physics,""",
+              """        return CustomScrollView(
+                    controller: controller,
+                    physics: physics,
+                    cacheExtent: 600,""",
+          )
+
+          replace_once(
+              "lib/components/scroll.dart",
+              "    if (App.isMacOS) {",
+              "    if (App.isMacOS || App.isMobile) {",
+          )
+
+          # 19. history_cache.dart: 修复 find() 未写入缓存的 Bug，上限 10 -> 256（消除滑书架时每帧同步查 SQLite）
+          replace_once(
+              "lib/features/history/history_cache.dart",
+              """    _recent[key] = item;
+              if (_recent.length > 10) _recent.remove(_recent.keys.first);
+            }
+
+            History? find(String id, int type) {
+              if (_known == null) refresh();
+              final key = (id, type);
+              if (!_contains(key)) return null;
+              final cached = _recent[key];
+              if (cached != null && cached.id == id && cached.type.value == type) {
+                return cached;
+              }
+              _recent.remove(key);
+              return load(id, type);
+            }""",
+              """    _recent.remove(key);
+              _recent[key] = item;
+              while (_recent.length > 256) {
+                _recent.remove(_recent.keys.first);
+              }
+            }
+
+            History? find(String id, int type) {
+              if (_known == null) refresh();
+              final key = (id, type);
+              if (!_contains(key)) return null;
+              final cached = _recent[key];
+              if (cached != null && cached.id == id && cached.type.value == type) {
+                return cached;
+              }
+              _recent.remove(key);
+              final loaded = load(id, type);
+              if (loaded != null && loaded.id == id && loaded.type.value == type) {
+                _recent[key] = loaded;
+                while (_recent.length > 256) {
+                  _recent.remove(_recent.keys.first);
+                }
+              }
+              return loaded;
+            }""",
+          )
+
+          # 20. comic_file_rules.dart & local_reading.dart: 预编译自然排序正则 + 章节定位 O(C^2) -> O(C)
+          replace_once(
+              "lib/features/comic_storage/comic_file_rules.dart",
+              r"""int compareComicFileNames(String a, String b) {
+            final aName = _baseName(a);
+            final bName = _baseName(b);
+            final parts = RegExp(r'\d+|\D+');
+            final aParts = parts.allMatches(aName.toLowerCase()).toList();
+            final bParts = parts.allMatches(bName.toLowerCase()).toList();
+            for (var i = 0; i < aParts.length && i < bParts.length; i++) {
+              final left = aParts[i].group(0)!;
+              final right = bParts[i].group(0)!;
+              final leftNumber = left.codeUnitAt(0) >= 48 && left.codeUnitAt(0) <= 57;
+              final rightNumber = right.codeUnitAt(0) >= 48 && right.codeUnitAt(0) <= 57;
+              int comparison;
+              if (leftNumber && rightNumber) {
+                // Comparing significant digit counts avoids overflowing large IDs.
+                final l = left.replaceFirst(RegExp(r'^0+'), '');
+                final r = right.replaceFirst(RegExp(r'^0+'), '');""",
+              r"""final _comicFileNameParts = RegExp(r'\d+|\D+');
+          final _leadingZeros = RegExp(r'^0+');
+
+          int compareComicFileNames(String a, String b) {
+            final aName = _baseName(a);
+            final bName = _baseName(b);
+            final aParts = _comicFileNameParts.allMatches(aName.toLowerCase()).toList();
+            final bParts = _comicFileNameParts.allMatches(bName.toLowerCase()).toList();
+            for (var i = 0; i < aParts.length && i < bParts.length; i++) {
+              final left = aParts[i].group(0)!;
+              final right = bParts[i].group(0)!;
+              final leftNumber = left.codeUnitAt(0) >= 48 && left.codeUnitAt(0) <= 57;
+              final rightNumber = right.codeUnitAt(0) >= 48 && right.codeUnitAt(0) <= 57;
+              int comparison;
+              if (leftNumber && rightNumber) {
+                // Comparing significant digit counts avoids overflowing large IDs.
+                final l = left.replaceFirst(_leadingZeros, '');
+                final r = right.replaceFirst(_leadingZeros, '');""",
+          )
+
+          replace_once(
+              "lib/features/local_comics/local_reading.dart",
+              """  if (downloadedChapters.isNotEmpty && chapters != null) {
+              if (chapters.isGrouped) {
+                // Preserve the existing group selection rule during structural migration:
+                // the first downloaded chapter in the last matching group wins.
+                for (var i = 0; i < chapters.groupCount; i++) {
+                  final keys = chapters.getGroupByIndex(i).keys.toList();
+                  for (var j = 0; j < keys.length; j++) {
+                    if (downloadedChapters.contains(keys[j])) {
+                      firstDownloadedChapter = j + 1;
+                      firstDownloadedGroup = i + 1;
+                      break;
+                    }
+                  }
+                }
+              } else {
+                final keys = chapters.allChapters.keys.toList();
+                for (var i = 0; i < keys.length; i++) {
+                  if (downloadedChapters.contains(keys[i])) {""",
+              """  if (downloadedChapters.isNotEmpty && chapters != null) {
+              final downloadedSet = downloadedChapters is Set<String>
+                  ? downloadedChapters
+                  : downloadedChapters.toSet();
+              if (chapters.isGrouped) {
+                // Preserve the existing group selection rule during structural migration:
+                // the first downloaded chapter in the last matching group wins.
+                for (var i = 0; i < chapters.groupCount; i++) {
+                  final keys = chapters.getGroupByIndex(i).keys.toList();
+                  for (var j = 0; j < keys.length; j++) {
+                    if (downloadedSet.contains(keys[j])) {
+                      firstDownloadedChapter = j + 1;
+                      firstDownloadedGroup = i + 1;
+                      break;
+                    }
+                  }
+                }
+              } else {
+                final keys = chapters.allChapters.keys.toList();
+                for (var i = 0; i < keys.length; i++) {
+                  if (downloadedSet.contains(keys[i])) {""",
+          )
+
+          # =====================================================================
+          # 五、SQLite 缓存库、冷启动速度 & Android 原生修复
+          # =====================================================================
+
+          # 21. SQLite 优化：全局安全 TRUNCATE + 8MB缓存 + 内存临时表；cache.db 专用 WAL + 3个缺失索引 + O(N)启动扫描 + 节流写盘
+          replace_once(
+              "lib/foundation/sqlite_connection.dart",
+              """Database openSqliteDatabase(
+            String path, {
+            Database Function(String path)? databaseFactory,
+          }) {
+            final db = (databaseFactory ?? sqlite3.open)(path);
+            try {
+              db.execute('PRAGMA journal_mode = DELETE;');
+              db.execute('PRAGMA synchronous = NORMAL;');
+              db.execute('PRAGMA busy_timeout = 5000;');
+              return db;""",
+              """Database openSqliteDatabase(
+            String path, {
+            Database Function(String path)? databaseFactory,
+            String journalMode = 'TRUNCATE',
+          }) {
+            final db = (databaseFactory ?? sqlite3.open)(path);
+            try {
+              db.execute('PRAGMA journal_mode = $journalMode;');
+              db.execute('PRAGMA synchronous = NORMAL;');
+              db.execute('PRAGMA busy_timeout = 5000;');
+              db.execute('PRAGMA temp_store = MEMORY;');
+              db.execute('PRAGMA cache_size = -8000;');
+              return db;""",
+          )
+
+          replace_once(
+              "lib/foundation/cache_manager.dart",
+              "    final database = (openDatabase ?? openSqliteDatabase)(_dbPath);",
+              "    final database = openDatabase != null ? openDatabase(_dbPath) : openSqliteDatabase(_dbPath, journalMode: 'WAL');",
+          )
+
+          replace_once(
+              "lib/foundation/cache_manager.dart",
+              """        CREATE TABLE IF NOT EXISTS cover_validation (
+                    identity TEXT PRIMARY KEY NOT NULL,
+                    url TEXT NOT NULL,
+                    cache_key TEXT NOT NULL,
+                    checked_at INTEGER NOT NULL,
+                    request_key TEXT NOT NULL,
+                    etag TEXT,
+                    last_modified TEXT
+                  );
+                ''');
+                _db = database;""",
+              """        CREATE TABLE IF NOT EXISTS cover_validation (
+                    identity TEXT PRIMARY KEY NOT NULL,
+                    url TEXT NOT NULL,
+                    cache_key TEXT NOT NULL,
+                    checked_at INTEGER NOT NULL,
+                    request_key TEXT NOT NULL,
+                    etag TEXT,
+                    last_modified TEXT
+                  );
+                ''');
+                database.execute(
+                  'CREATE INDEX IF NOT EXISTS idx_cache_dir_name ON cache(dir, name);',
+                );
+                database.execute(
+                  'CREATE INDEX IF NOT EXISTS idx_cache_expires ON cache(expires);',
+                );
+                database.execute(
+                  'CREATE INDEX IF NOT EXISTS idx_cover_validation_checked_at ON cover_validation(checked_at DESC);',
+                );
+                _db = database;""",
+          )
+
+          replace_once(
+              "lib/foundation/cache_manager.dart",
+              """      // update time
+                var expires = now + 7 * 24 * 60 * 60 * 1000;
+                _db.execute(
+                  '''
+                  UPDATE cache
+                  SET expires = ?
+                  WHERE key = ?
+                ''',
+                  [expires, key],
+                );
+                return file;""",
+              """      // Throttle TTL refresh to once per 24h to avoid flash writes on every hit
+                if (expires - now < 6 * 24 * 60 * 60 * 1000) {
+                  var nextExpires = now + 7 * 24 * 60 * 60 * 1000;
+                  _db.execute(
+                    '''
+                    UPDATE cache
+                    SET expires = ?
+                    WHERE key = ?
+                  ''',
+                    [nextExpires, key],
+                  );
+                }
+                return file;""",
+          )
+
+          replace_once(
+              "lib/foundation/cache_scan.dart",
+              """    var db = openSqliteDatabase(dbPath);
+              try {
+                await for (var file in Directory(dir).list(recursive: true)) {
+                  if (file is File) {
+                    var size = await file.length();
+                    var segments = file.uri.pathSegments;
+                    var name = segments.last;
+                    var dir = segments.elementAtOrNull(segments.length - 2) ?? "*";
+                    var res = db.select(
+                      '''
+                        SELECT * FROM cache
+                        WHERE dir = ? AND name = ?
+                      ''',
+                      [dir, name],
+                    );
+                    if (res.isEmpty) {
+                      unmanagedFiles.add(file.path);
+                    } else {
+                      totalSize += size;
+                    }
+                  }
+                }
+              } finally {""",
+              """    var db = openSqliteDatabase(dbPath, journalMode: 'WAL');
+              try {
+                final known = <String>{
+                  for (final row in db.select('SELECT dir, name FROM cache'))
+                    '${row['dir']}/${row['name']}',
+                };
+                await for (var file in Directory(dir).list(recursive: true)) {
+                  if (file is File) {
+                    var size = await file.length();
+                    var segments = file.uri.pathSegments;
+                    var name = segments.last;
+                    var entryDir = segments.elementAtOrNull(segments.length - 2) ?? "*";
+                    if (!known.contains('$entryDir/$name')) {
+                      unmanagedFiles.add(file.path);
+                    } else {
+                      totalSize += size;
+                    }
+                  }
+                }
+              } finally {""",
+          )
+
+          replace_once(
+              "lib/features/local_comics/local_repository.dart",
+              """        PRIMARY KEY (id, comic_type)
+                );
+              ''');
+            });""",
+              """        PRIMARY KEY (id, comic_type)
+                );
+              ''');
+              db.execute('CREATE INDEX IF NOT EXISTS idx_comics_created_at ON comics(created_at DESC);');
+              db.execute('CREATE INDEX IF NOT EXISTS idx_comics_title ON comics(title);');
+              db.execute('CREATE INDEX IF NOT EXISTS idx_comics_directory ON comics(directory);');
+              db.execute('CREATE INDEX IF NOT EXISTS idx_comics_type ON comics(comic_type);');
+            });""",
+          )
+
+          replace_once(
+              "lib/features/history/history_repository.dart",
+              """    for (final name in ['chapter_title', 'group_title']) {
+                if (!columns.any((element) => element['name'] == name)) {
+                  db.execute('alter table $_table add column $name text;');
+                }
+              }
+            }""",
+              """    for (final name in ['chapter_title', 'group_title']) {
+                if (!columns.any((element) => element['name'] == name)) {
+                  db.execute('alter table $_table add column $name text;');
+                }
+              }
+              db.execute('create index if not exists $_schema."idx_history_time" on "history"(time DESC);');
+            }""",
+          )
+
+          # 22. 冷启动加速：2.75MB 标签/翻译 JSON 移入后台 Isolate 解码 + App.init 并行查询 + 高刷异步设置 + SAF 启动检查异步化
+          replace_once(
+              "lib/features/comic_source/tags_translation.dart",
+              "import 'dart:convert';",
+              "import 'dart:convert';\nimport 'dart:isolate';",
+          )
+
+          replace_once(
+              "lib/features/comic_source/tags_translation.dart",
+              """    Map<String, Map<String, String>> decode(String content) => {
+                for (final entry in (jsonDecode(content) as Map<String, dynamic>).entries)
+                  entry.key: Map<String, String>.from(entry.value as Map),
+              };
+              _tables = {
+                AppLanguage.simplifiedChinese: decode(tables[0]),
+                AppLanguage.traditionalChinese: decode(tables[1]),
+              };""",
+              """    final rawZh = tables[0];
+              final rawTw = tables[1];
+              final decoded = await Isolate.run(() {
+                Map<String, Map<String, String>> decode(String content) => {
+                  for (final entry
+                      in (jsonDecode(content) as Map<String, dynamic>).entries)
+                    entry.key: Map<String, String>.from(entry.value as Map),
+                };
+                return (decode(rawZh), decode(rawTw));
+              });
+              _tables = {
+                AppLanguage.simplifiedChinese: decoded.$1,
+                AppLanguage.traditionalChinese: decoded.$2,
+              };""",
+          )
+
+          replace_once(
+              "lib/foundation/translations.dart",
+              "import 'dart:convert';",
+              "import 'dart:convert';\nimport 'dart:isolate';",
+          )
+
+          replace_once(
+              "lib/foundation/translations.dart",
+              """    var data = await rootBundle.load("assets/translation.json");
+              var json = jsonDecode(utf8.decode(data.buffer.asUint8List()));
+              translations = {
+                for (var e in json.entries) e.key: Map<String, String>.from(e.value),
+              };""",
+              """    var data = await rootBundle.load("assets/translation.json");
+              final bytes = data.buffer.asUint8List(
+                data.offsetInBytes,
+                data.lengthInBytes,
+              );
+              translations = await Isolate.run(() {
+                final json = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+                return {
+                  for (final e in json.entries)
+                    e.key: Map<String, String>.from(e.value as Map),
+                };
+              });""",
+          )
+
+          replace_once(
+              "lib/foundation/app.dart",
+              """  Future<void> init() async {
+              await _initVersion();
+              if (isHarmonyOS) {
+                final directories = await HarmonyOS.directories();
+                cachePath = directories.cache;
+                dataPath = directories.data;
+              } else {
+                cachePath = (await getApplicationCacheDirectory()).path;
+                dataPath = (await getApplicationSupportDirectory()).path;
+              }
+              if (isWindows) {
+                await _migrateLegacyWindowsPath(cachePath);
+                await _migrateLegacyWindowsPath(dataPath);
+              }
+              if (isAndroid) {
+                externalStoragePath = (await getExternalStorageDirectory())!.path;
+              }
+              isInitialized = true;
+            }""",
+              """  Future<void> init() async {
+              if (isHarmonyOS) {
+                await _initVersion();
+                final directories = await HarmonyOS.directories();
+                cachePath = directories.cache;
+                dataPath = directories.data;
+              } else if (isAndroid) {
+                final results = await Future.wait<Object?>([
+                  _initVersion(),
+                  getApplicationCacheDirectory(),
+                  getApplicationSupportDirectory(),
+                  getExternalStorageDirectory(),
+                ]);
+                cachePath = (results[1] as Directory).path;
+                dataPath = (results[2] as Directory).path;
+                externalStoragePath = (results[3] as Directory).path;
+              } else {
+                final results = await Future.wait<Object?>([
+                  _initVersion(),
+                  getApplicationCacheDirectory(),
+                  getApplicationSupportDirectory(),
+                ]);
+                cachePath = (results[1] as Directory).path;
+                dataPath = (results[2] as Directory).path;
+              }
+              if (isWindows) {
+                await _migrateLegacyWindowsPath(cachePath);
+                await _migrateLegacyWindowsPath(dataPath);
+              }
+              isInitialized = true;
+            }""",
+          )
+
+          replace_once(
+              "lib/app_runtime/init.dart",
+              "import 'package:display_mode/display_mode.dart';",
+              "import 'dart:async' show unawaited;\nimport 'package:display_mode/display_mode.dart';",
+          )
+
+          replace_once(
+              "lib/app_runtime/init.dart",
+              """  if (App.isAndroid) {
+              try {
+                await FlutterDisplayMode.setHighRefreshRate();
+              } catch (e) {
+                Log.error("Display Mode", "Failed to set high refresh rate: $e");
+              }
+            }""",
+              """  if (App.isAndroid) {
+              unawaited(
+                FlutterDisplayMode.setHighRefreshRate().catchError((Object e) {
+                  Log.error("Display Mode", "Failed to set high refresh rate: $e");
+                }),
+              );
+            }""",
+          )
+
+          replace_once(
+              "lib/features/local_comics/local.dart",
+              """  void _checkNoMedia() {
+              if (App.isAndroid) {
+                var file = File(FilePath.join(path, '.nomedia'));
+                if (!file.existsSync()) {
+                  file.createSync();
+                }
+              }
+            }""",
+              """  Future<void> _checkNoMedia() async {
+              if (App.isAndroid) {
+                var file = File(FilePath.join(path, '.nomedia'));
+                if (!await file.exists()) {
+                  await file.create();
+                }
+              }
+            }""",
+          )
+
+          replace_once(
+              "lib/features/local_comics/local.dart",
+              """      try {
+                  _checkNoMedia();
+                } catch (error, stack) {""",
+              """      try {
+                  await _checkNoMedia();
+                } catch (error, stack) {""",
+          )
+
+          replace_once(
+              "lib/features/local_comics/local.dart",
+              """  Future<void> _checkPathValidation({bool allowFallback = true}) async {
+              var testFile = File(FilePath.join(path, 'venera_test'));
+              try {
+                testFile.createSync();
+                testFile.deleteSync();
+              } catch (e) {""",
+              """  Future<void> _checkPathValidation({bool allowFallback = true}) async {
+              var testFile = File(FilePath.join(path, 'venera_test'));
+              try {
+                await testFile.create();
+                await testFile.delete();
+              } catch (e) {""",
+          )
+
+          replace_once(
+              "lib/features/local_comics/local.dart",
+              """    } else if (_libraryPathFile.existsSync()) {
+                path = _libraryPathFile.readAsStringSync();
+                if (!directory.existsSync()) {
+                  path = await findDefaultPath();
+                }
+              } else {
+                path = await findDefaultPath();
+              }
+              _checkNotDisposed();
+              try {
+                if (!directory.existsSync()) {
+                  await directory.create();
+                }
+              } catch (e, s) {
+                Log.error("IO", "Failed to create local folder: $e", s);
+              }
+              _checkNotDisposed();
+              await _checkPathValidation(allowFallback: relocatedPath == null);
+              _checkNotDisposed();
+              _checkNoMedia();""",
+              """    } else if (_libraryPathFile.existsSync()) {
+                path = _libraryPathFile.readAsStringSync();
+                if (!await directory.exists()) {
+                  path = await findDefaultPath();
+                }
+              } else {
+                path = await findDefaultPath();
+              }
+              _checkNotDisposed();
+              try {
+                if (!await directory.exists()) {
+                  await directory.create();
+                }
+              } catch (e, s) {
+                Log.error("IO", "Failed to create local folder: $e", s);
+              }
+              _checkNotDisposed();
+              await _checkPathValidation(allowFallback: relocatedPath == null);
+              _checkNotDisposed();
+              await _checkNoMedia();""",
+          )
+
+          # 23. Android 原生修复与优化：修复 MainActivity.kt 选目录漏 return 导致的整目录拷贝 Bug + 64KB 缓冲 + largeHeap
+          replace_once(
+              "android/app/src/main/kotlin/com/github/cyrilpeng/veneranext/MainActivity.kt",
+              """            if(plain.startsWith(externalStoragePrefix)) {
+                          val path = plain.substring(externalStoragePrefix.length)
+                          result.success(Environment.getExternalStorageDirectory().absolutePath + "/" + path)
+                      }""",
+              """            if(plain.startsWith(externalStoragePrefix)) {
+                          val path = plain.substring(externalStoragePrefix.length)
+                          result.success(Environment.getExternalStorageDirectory().absolutePath + "/" + path)
+                          return
+                      }""",
+          )
+
+          replace_once(
+              "android/app/src/main/kotlin/com/github/cyrilpeng/veneranext/MainActivity.kt",
+              "input.copyTo(output, bufferSize = DEFAULT_BUFFER_SIZE)",
+              "input.copyTo(output, bufferSize = 64 * 1024)",
+          )
+
+          replace_once(
+              "android/app/src/main/AndroidManifest.xml",
+              """    <application
+                  android:label="VeneraNext"
+                  android:name="${applicationName}"
+                  android:icon="@mipmap/ic_launcher">""",
+              """    <application
+                  android:label="VeneraNext"
+                  android:name="${applicationName}"
+                  android:largeHeap="true"
+                  android:icon="@mipmap/ic_launcher">""",
+          )
+
+          print("All 23 ultimate optimizations applied successfully!")
           EOF
 
       - name: 如勾选共存模式，修改包名与应用名称
@@ -601,26 +2598,85 @@ jobs:
           python3 - <<'EOF'
           from pathlib import Path
 
-          gradle = Path("android/app/build.gradle")
-          gradle.write_text(
-              gradle.read_text(encoding="utf-8").replace(
-                  'applicationId = "com.github.cyrilpeng.veneranext"',
-                  'applicationId = "com.github.cyrilpeng.veneranext.custom"',
-                  1,
-              ),
-              encoding="utf-8",
+          def replace_once(path_str: str, old: str, new: str) -> None:
+              p = Path(path_str)
+              text = p.read_text(encoding="utf-8")
+              assert old in text, f"Target snippet not found in {path_str}"
+              assert text.count(old) == 1, f"Target snippet matched multiple times in {path_str}"
+              p.write_text(text.replace(old, new, 1), encoding="utf-8")
+              print(f"[OK] Coexist patched {path_str}")
+
+          replace_once(
+              "android/app/build.gradle",
+              'applicationId = "com.github.cyrilpeng.veneranext"',
+              'applicationId = "com.github.cyrilpeng.veneranext.custom"',
           )
 
-          manifest = Path("android/app/src/main/AndroidManifest.xml")
-          manifest.write_text(
-              manifest.read_text(encoding="utf-8").replace(
-                  'android:label="VeneraNext"',
-                  'android:label="VeneraNext 优化"',
-                  1,
-              ),
-              encoding="utf-8",
+          replace_once(
+              "android/app/src/main/AndroidManifest.xml",
+              'android:label="VeneraNext"',
+              'android:label="VeneraNext 终极版"',
           )
           EOF
+
+      - name: 如勾选仅构 arm64-v8a，裁剪构建架构以提速 60%
+        if: ${{ inputs.arm64_only }}
+        run: |
+          python3 - <<'EOF'
+          from pathlib import Path
+
+          def replace_once(path_str: str, old: str, new: str) -> None:
+              p = Path(path_str)
+              text = p.read_text(encoding="utf-8")
+              assert old in text, f"Target snippet not found in {path_str}"
+              assert text.count(old) == 1, f"Target snippet matched multiple times in {path_str}"
+              p.write_text(text.replace(old, new, 1), encoding="utf-8")
+              print(f"[OK] ABI trimmed {path_str}")
+
+          replace_once(
+              "android/app/build.gradle",
+              """    splits{
+                  abi {
+                      reset()
+                      include 'armeabi-v7a', 'arm64-v8a', 'x86_64'
+                      enable true
+                      universalApk true
+                  }
+              }""",
+              """    splits{
+                  abi {
+                      reset()
+                      include 'arm64-v8a'
+                      enable true
+                      universalApk false
+                  }
+              }""",
+          )
+
+          replace_once(
+              "android/app/build.gradle",
+              """        release {
+                      minifyEnabled true
+                      shrinkResources true
+                      ndk {
+                          abiFilters "armeabi-v7a", "arm64-v8a", "x86_64"
+                      }
+                      signingConfig signingConfigs.release
+                  }""",
+              """        release {
+                      minifyEnabled true
+                      shrinkResources true
+                      ndk {
+                          abiFilters "arm64-v8a"
+                      }
+                      signingConfig signingConfigs.release
+                  }""",
+          )
+          EOF
+
+      - name: 启用 Gradle 并行与构建缓存加速
+        run: |
+          printf '\norg.gradle.parallel=true\norg.gradle.caching=true\n' >> android/gradle.properties
 
       - uses: subosito/flutter-action@v2
         with:
@@ -639,30 +2695,58 @@ jobs:
             android/gradle/wrapper/gradle-wrapper.properties
             pubspec.lock
 
-      - name: 自动生成临时 Release 签名证书
+      - name: 缓存 Rust / Cargo 依赖与编译产物
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            packages/rhttp/rust/target
+          key: ${{ runner.os }}-cargo-${{ inputs.arm64_only }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ inputs.arm64_only }}-
+            ${{ runner.os }}-cargo-
+
+      - name: 配置 Release 签名（优先使用 Secrets 固定密钥，未配置则自动免密钥生成）
+        env:
+          ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          ANDROID_KEY_PROPERTIES: ${{ secrets.ANDROID_KEY_PROPERTIES }}
         run: |
-          keytool -genkeypair -noprompt \
-            -keystore android/my-release.keystore \
-            -storepass venera123456 \
-            -keypass venera123456 \
-            -alias mykey \
-            -dname "CN=VeneraNext Custom,O=Custom,C=CN" \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000
-          printf '%s\n' \
-            'storePassword=venera123456' \
-            'keyPassword=venera123456' \
-            'keyAlias=mykey' \
-            'storeFile=../my-release.keystore' \
-            > android/key.properties
+          if [ -n "$ANDROID_KEYSTORE" ] && [ -n "$ANDROID_KEY_PROPERTIES" ]; then
+            echo "检测到已配置固定签名 Secrets，使用固定密钥签名（支持日后保留数据覆盖更新）..."
+            printf '%s' "$ANDROID_KEYSTORE" | base64 -d > android/keystore.jks
+            printf '%s\n' "$ANDROID_KEY_PROPERTIES" > android/key.properties
+          else
+            echo "未配置固定签名 Secrets，自动生成免密钥临时 Release 签名证书..."
+            keytool -genkeypair -noprompt \
+              -keystore android/my-release.keystore \
+              -storepass venera123456 \
+              -keypass venera123456 \
+              -alias mykey \
+              -dname "CN=VeneraNext Ultimate,O=Custom,C=CN" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000
+            printf '%s\n' \
+              'storePassword=venera123456' \
+              'keyPassword=venera123456' \
+              'keyAlias=mykey' \
+              'storeFile=../my-release.keystore' \
+              > android/key.properties
+          fi
 
       - name: 准备 Rust Android 工具链
         run: |
-          python3 .github/scripts/prepare_rust_toolchain.py \
-            --target aarch64-linux-android \
-            --target armv7-linux-androideabi \
-            --target x86_64-linux-android
+          if [ "${{ inputs.arm64_only }}" = "true" ]; then
+            python3 .github/scripts/prepare_rust_toolchain.py \
+              --target aarch64-linux-android
+          else
+            python3 .github/scripts/prepare_rust_toolchain.py \
+              --target aarch64-linux-android \
+              --target armv7-linux-androideabi \
+              --target x86_64-linux-android
+          fi
 
       - name: 配置 Gradle 插件仓库
         run: |
@@ -681,9 +2765,14 @@ jobs:
         run: flutter pub get --enforce-lockfile
 
       - name: 编译 Android Release APK
-        run: flutter build apk --release --flavor mobile
+        run: |
+          if [ "${{ inputs.arm64_only }}" = "true" ]; then
+            flutter build apk --release --flavor mobile --target-platform android-arm64
+          else
+            flutter build apk --release --flavor mobile
+          fi
 
-      - name: 上传 APK (arm64-v8a，绝大多数安卓手机用这个)
+      - name: 上传 APK (arm64-v8a，现代安卓手机直接安装这个)
         uses: actions/upload-artifact@v7
         with:
           name: apk-arm64-v8a
@@ -692,6 +2781,7 @@ jobs:
           retention-days: 30
 
       - name: 上传通用 APK (universal 备用)
+        if: ${{ !inputs.arm64_only }}
         uses: actions/upload-artifact@v7
         with:
           name: apk-universal
