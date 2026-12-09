@@ -100,40 +100,29 @@ jobs:
           )
 
           # 2. SafDocuments.kt:
-          #    - 缓存 grants + knownTreePaths + rootNodes，消除 SharedPreferences 锁与重复 IPC
-          #    - 单目录细粒度锁(Single-flight)避免 4 线程并发冷目录惊群
+          #    - 原子快照缓存 grants + knownTreePaths + rootNodes，消除 SharedPreferences 锁与多线程竞态
+          #    - 固定 64 槽分片锁（O(1) 内存）避免 4 线程并发冷目录惊群
           #    - ExternalStorageProvider 直连 URI 快速通道（冷漫画 0 次目录扫描，1 次 Binder IPC 直开）
           #    - 缺失文件/目录误开绝不清空全局缓存，单目录未命中只刷新当前目录
-          #    - list 优先读索引缓存；stat 对 size<=0 复核实时节点，杜绝写入后 length() 竞态
-          replace_once(
-              "packages/venera_saf/android/src/main/kotlin/com/cyrilpeng/venera_saf/SafDocuments.kt",
-              "import java.util.Locale",
-              "import java.util.Locale\nimport java.util.concurrent.ConcurrentHashMap",
-          )
-
+          #    - list 优先读索引缓存；stat 对 size<=0 复核实时节点（遇删除自动刷新，不掩盖 notFound）
           replace_once(
               "packages/venera_saf/android/src/main/kotlin/com/cyrilpeng/venera_saf/SafDocuments.kt",
               """    private val grantLock = Any()
               private val directoryIndexes = SafDirectoryIndexCache<Node>(nameOf = { it.name })
               private var indexedGrants = emptySet<Triple<Uri, Boolean, Boolean>>()""",
-              """    private val grantLock = Any()
+              """    private data class GrantSnapshot(val active: List<Grant>, val knownPaths: List<String>)
+              private val grantLock = Any()
               private val grantFetchLock = Any()
-              private val dirLocks = ConcurrentHashMap<String, Any>()
+              private val dirLocks = Array(64) { Any() }
               private val directoryIndexes = SafDirectoryIndexCache<Node>(nameOf = { it.name })
               private var indexedGrants = emptySet<Triple<Uri, Boolean, Boolean>>()
-              private var cachedGrants: List<Grant>? = null
+              private var cachedSnapshot: GrantSnapshot? = null
               private var cachedGrantsAt: Long = 0L
-              private var cachedKnownPaths: List<String> = emptyList()
               private val rootNodes = mutableMapOf<Pair<Uri, String>, Pair<Long, Node>>()
 
               private fun nowMs(): Long = System.nanoTime() / 1_000_000
 
-              private fun dirLock(key: String): Any {
-                  val existing = dirLocks[key]
-                  if (existing != null) return existing
-                  val created = Any()
-                  return dirLocks.putIfAbsent(key, created) ?: created
-              }
+              private fun dirLock(key: String): Any = dirLocks[(key.hashCode() and 0x7fffffff) % dirLocks.size]
 
               private fun invalidateDirectoryCaches() {
                   directoryIndexes.invalidate()
@@ -145,9 +134,8 @@ jobs:
               private fun invalidateAllCaches() {
                   directoryIndexes.invalidate()
                   synchronized(grantLock) {
-                      cachedGrants = null
+                      cachedSnapshot = null
                       cachedGrantsAt = 0L
-                      cachedKnownPaths = emptyList()
                       rootNodes.clear()
                   }
               }""",
@@ -204,11 +192,11 @@ jobs:
                   }
                   return active
               }""",
-              """    private fun grants(fresh: Boolean = false): List<Grant> {
+              """    private fun grants(fresh: Boolean = false): GrantSnapshot {
                   if (!fresh) {
                       val now = nowMs()
                       synchronized(grantLock) {
-                          val cached = cachedGrants
+                          val cached = cachedSnapshot
                           if (cached != null && now - cachedGrantsAt in 0 until 5_000) {
                               return cached
                           }
@@ -218,7 +206,7 @@ jobs:
                       if (!fresh) {
                           val now = nowMs()
                           synchronized(grantLock) {
-                              val cached = cachedGrants
+                              val cached = cachedSnapshot
                               if (cached != null && now - cachedGrantsAt in 0 until 5_000) {
                                   return cached
                               }
@@ -238,11 +226,12 @@ jobs:
                           val storage = preferences ?: throw SafFailure(5, "Grant registry is unavailable")
                           val known = storage.getStringSet("known_tree_ids", emptySet())!!.toMutableSet()
                           if (known.addAll(active.map { it.id })) storage.edit().putStringSet("known_tree_ids", known).apply()
-                          cachedKnownPaths = known.map { PREFIX + it }.sortedByDescending { it.length }
-                          cachedGrants = active
+                          val knownPaths = known.map { PREFIX + it }.sortedByDescending { it.length }
+                          val snapshot = GrantSnapshot(active, knownPaths)
+                          cachedSnapshot = snapshot
                           cachedGrantsAt = nowMs()
+                          return snapshot
                       }
-                      return active
                   }
               }""",
           )
@@ -263,11 +252,10 @@ jobs:
               }""",
               """    private fun grant(path: String, fresh: Boolean = false): Grant {
                   validPath(path)
-                  val active = grants(fresh = fresh)
-                  val knownPaths = synchronized(grantLock) { cachedKnownPaths }
-                  val longest = knownPaths.firstOrNull { path == it || path.startsWith(it + "/") }?.length
+                  val snapshot = grants(fresh = fresh)
+                  val longest = snapshot.knownPaths.firstOrNull { path == it || path.startsWith(it + "/") }?.length
                       ?: throw SafFailure(13, "No persistent directory permission for $path")
-                  val selected = active.filter { it.path.length == longest && (path == it.path || path.startsWith(it.path + "/")) }
+                  val selected = snapshot.active.filter { it.path.length == longest && (path == it.path || path.startsWith(it.path + "/")) }
                   if (selected.isEmpty()) throw SafFailure(13, "Persistent directory permission was revoked for $path")
                   if (selected.size != 1) throw SafFailure(22, "Multiple document providers share this tree ID: $path")
                   return selected.single()
@@ -381,7 +369,7 @@ jobs:
                   val segs = parts(grant, path)
                   if (segs.isEmpty()) return grant.id
                   val rel = segs.joinToString("/")
-                  return if (grant.id.endsWith(":")) "${grant.id}$rel" else "${grant.id}/$rel"
+                  return if (grant.id.endsWith(":") || grant.id.endsWith("/")) "${grant.id}$rel" else "${grant.id}/$rel"
               }
 
               private fun rootNode(grant: Grant, useIndex: Boolean): Node {
@@ -451,6 +439,12 @@ jobs:
 
           replace_once(
               "packages/venera_saf/android/src/main/kotlin/com/cyrilpeng/venera_saf/SafDocuments.kt",
+              "                        val roots = grants()",
+              "                        val roots = grants().active",
+          )
+
+          replace_once(
+              "packages/venera_saf/android/src/main/kotlin/com/cyrilpeng/venera_saf/SafDocuments.kt",
               """                    "stat" -> resolve(root, path, useIndex = true)?.json(path)
                                   ?: JSONObject().put("type", "notFound").put("size", -1)
                               "parent" -> JSONObject().put("path", parentPath(root, path))
@@ -460,7 +454,17 @@ jobs:
               """                    "stat" -> {
                                   val found = resolve(root, path, useIndex = true)
                                   val checked = if (found != null && !found.directory && found.size <= 0) {
-                                      try { node(root, found.uri) ?: found } catch (_: Exception) { found }
+                                      try {
+                                          node(root, found.uri) ?: run {
+                                              invalidateDirectoryCaches()
+                                              resolve(root, path, useIndex = false)
+                                          }
+                                      } catch (_: FileNotFoundException) {
+                                          invalidateDirectoryCaches()
+                                          resolve(root, path, useIndex = false)
+                                      } catch (_: Exception) {
+                                          found
+                                      }
                                   } else {
                                       found
                                   }
@@ -471,7 +475,7 @@ jobs:
                                   val entries = try {
                                       childrenMap(root, required(root, path, useIndex = true), useCache = true).values
                                   } catch (error: Exception) {
-                                      if (error is SafFailure && error.code in setOf(2, 20, 21, 22)) throw error
+                                      if (error is SafFailure && error.code in setOf(2, 17, 20, 21, 22)) throw error
                                       invalidateAllCaches()
                                       val freshRoot = grant(path, fresh = true)
                                       requireAccess(freshRoot)
@@ -581,6 +585,7 @@ jobs:
           };""",
               """pthread_key_t jni_env_key;
           pthread_once_t jni_env_key_once = PTHREAD_ONCE_INIT;
+          bool jni_env_key_ready = false;
 
           void detach_jni_thread(void *value) {
             if (!value) return;
@@ -590,25 +595,31 @@ jobs:
           }
 
           void create_jni_env_key() {
-            pthread_key_create(&jni_env_key, detach_jni_thread);
+            jni_env_key_ready = (pthread_key_create(&jni_env_key, detach_jni_thread) == 0);
           }
 
           struct Environment {
+            JavaVM *vm = runtime_vm.load(std::memory_order_acquire);
             JNIEnv *env = nullptr;
+            bool detach_on_exit = false;
             Environment() {
-              auto *vm = runtime_vm.load(std::memory_order_acquire);
               if (!vm) return;
               const jint result = vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
               if (result == JNI_EDETACHED) {
-                if (vm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
+                if (vm->AttachCurrentThreadAsDaemon(&env, nullptr) == JNI_OK) {
                   pthread_once(&jni_env_key_once, create_jni_env_key);
-                  pthread_setspecific(jni_env_key, env);
+                  if (!jni_env_key_ready || pthread_setspecific(jni_env_key, env) != 0) {
+                    detach_on_exit = true;
+                  }
                 } else {
                   env = nullptr;
                 }
               } else if (result != JNI_OK) {
                 env = nullptr;
               }
+            }
+            ~Environment() {
+              if (detach_on_exit && vm) vm->DetachCurrentThread();
             }
           };""",
           )
@@ -896,14 +907,17 @@ jobs:
                       checkStop();
                       try {
                         final data = await file.readAsBytes();
-                        checkStop();
                         if (data.isEmpty) {
                           throw FileSystemException('Empty file read', file.path);
                         }
+                        checkStop();
                         return data;
                       } on FileSystemException catch (e) {
                         final code = e.osError?.errorCode;
-                        if (code == 2 || code == 13 || code == 21 ||
+                        final nonRetryable = Platform.isWindows
+                            ? (code == 2 || code == 3 || code == 5)
+                            : (code == 2 || code == 13 || code == 21);
+                        if (nonRetryable ||
                             attempt >= 2 ||
                             !BaseImageProvider.canRetryAfterFailure(checkStop)) {
                           rethrow;
@@ -973,7 +987,7 @@ jobs:
           }""",
           )
 
-          # 7. base_image_provider.dart & gallery_view.dart: 修复长条漫/跨页图绕过缩放限制导致的 GPU 纹理掉帧 + 翻页模式启用缩放
+          # 7. base_image_provider.dart: 修复长条漫/跨页图绕过缩放限制导致的 GPU 纹理掉帧（保留单页翻页模式原画质缩放）
           replace_once(
               "lib/foundation/image_provider/base_image_provider.dart",
               """    // ignore too wide or too tall image
@@ -1037,29 +1051,6 @@ jobs:
                 return TargetImageSize(width: w < 1 ? 1 : w, height: h < 1 ? 1 : h);
               }
               return TargetImageSize(width: width, height: height);""",
-          )
-
-          replace_once(
-              "lib/features/reader/gallery_view.dart",
-              """  ReaderImageProvider _imageProvider(String key) => ReaderImageProvider(
-              key,
-              data.sourceKey,
-              data.comicId,
-              data.chapterId,
-              page,
-              diagnostics: widget.imageWork.diagnostics,
-              decodePixelBudget: data.decodePixelBudget,
-            );""",
-              """  ReaderImageProvider _imageProvider(String key) => ReaderImageProvider(
-              key,
-              data.sourceKey,
-              data.comicId,
-              data.chapterId,
-              page,
-              enableResize: true,
-              diagnostics: widget.imageWork.diagnostics,
-              decodePixelBudget: data.decodePixelBudget,
-            );""",
           )
 
           # 8. comic_image.dart: 稳定 imageKey 维度 LRU 缓存（重开漫画 0 跳动 + 防内存泄漏）+ 合理占位高度
@@ -1153,10 +1144,10 @@ jobs:
           )
 
           # 9. continuous_view.dart & continuous_scroll.dart & chapter_navigation.dart:
-          #    - 瀑布流接入 ReaderImagePrecache（本地/网络双向解码预加载，彻底打破快滑延迟）
-          #    - minCacheExtent 1.0 屏缓冲区 + FilterQuality.low 消除首帧 GPU Mipmap 掉帧尖峰
+          #    - 瀑布流接入 ReaderImagePrecache（本地/网络双向解码预加载，严格使用流索引、遵守 preloadImageCount==0、支持退出恢复重绑）
+          #    - minCacheExtent 1.0 屏缓冲区（保留 FilterQuality.medium 避免网点摩尔纹）
           #    - 消除每帧 120Hz onFloatingButton(0) -> listEquals 分配风暴
-          #    - 消除每帧重复 syncPosition()
+          #    - 真正跳过每帧重复 syncPosition() 锚点遍历（不破坏首图加载后的锚点捕获）
           replace_once(
               "lib/features/reader/continuous_view.dart",
               "import 'image_read.dart';",
@@ -1171,9 +1162,22 @@ jobs:
               work: widget.imageWork,
               maximumConcurrent: 2,
             );
+            VoidCallback? _removePrecacheResumeListener;
             ImageConfiguration? _precacheConfiguration;
-            int? _lastPrecacheAnchor;
-            int? _lastPrecacheFlowCount;""",
+            Object? _lastPrecache;
+
+            int _currentFlowAnchor() =>
+                _waterfallIndexOfChapterPage(currentChapter, currentPage) ?? currentPage;
+
+            void _bindPrecacheResume() {
+              _removePrecacheResumeListener?.call();
+              _removePrecacheResumeListener = widget.imageWork.addResumeListener(() {
+                _lastPrecache = null;
+                if (mounted && !_disposed) {
+                  _scheduleDecodedPrecache(_currentFlowAnchor());
+                }
+              });
+            }""",
           )
 
           replace_once(
@@ -1184,9 +1188,10 @@ jobs:
               );
               super.initState();
             }""",
-              """    _initialCacheTimer = Timer(
+              """    _bindPrecacheResume();
+              _initialCacheTimer = Timer(
                 const Duration(milliseconds: 50),
-                () => cacheImages(currentPage),
+                () => cacheImages(_currentFlowAnchor()),
               );
               super.initState();
             }
@@ -1195,7 +1200,7 @@ jobs:
             void didChangeDependencies() {
               super.didChangeDependencies();
               _precacheConfiguration = createLocalImageConfiguration(context);
-              _scheduleDecodedPrecache(currentPage);
+              _scheduleDecodedPrecache(_currentFlowAnchor());
             }""",
           )
 
@@ -1210,15 +1215,28 @@ jobs:
                   work: widget.imageWork,
                   maximumConcurrent: 2,
                 );
-                _lastPrecacheAnchor = null;
-                _lastPrecacheFlowCount = null;""",
+                _lastPrecache = null;
+                _bindPrecacheResume();""",
+          )
+
+          replace_once(
+              "lib/features/reader/continuous_view.dart",
+              """      _releaseWaterfallLoading?.call();
+                _initSegments();
+              }""",
+              """      _releaseWaterfallLoading?.call();
+                _initSegments();
+                _scheduleDecodedPrecache(_currentFlowAnchor());
+              }""",
           )
 
           replace_once(
               "lib/features/reader/continuous_view.dart",
               """    unawaited(_waterfall.dispose());
               unawaited(_imageDownloads.dispose());""",
-              """    unawaited(_waterfall.dispose());
+              """    _removePrecacheResumeListener?.call();
+              _removePrecacheResumeListener = null;
+              unawaited(_waterfall.dispose());
               unawaited(_imageDownloads.dispose());
               unawaited(_imagePrecache.dispose());""",
           )
@@ -1243,17 +1261,29 @@ jobs:
             void _scheduleDecodedPrecache(int anchor) {
               final config = _precacheConfiguration;
               if (_disposed || !mounted || config == null) return;
-              if (_lastPrecacheAnchor == anchor &&
-                  _lastPrecacheFlowCount == _flowImageCount) {
-                return;
-              }
-              _lastPrecacheAnchor = anchor;
-              _lastPrecacheFlowCount = _flowImageCount;
-              final aheadCount = preCacheCount <= 0 ? 2 : math.min(preCacheCount, 3);
-              final decoded = <ReaderImageProvider>[];
+              final inputs = (
+                widget.imageWork,
+                data.sourceKey,
+                data.comicId,
+                currentChapter,
+                _waterfall.revision,
+                _flowImageCount,
+                preCacheCount,
+                data.decodePixelBudget,
+                config,
+                anchor,
+              );
+              if (_lastPrecache == inputs) return;
+              _lastPrecache = inputs;
               final retained = <ReaderImageProvider>[];
               final currentRef = _imageRefAt(anchor);
               if (currentRef != null) retained.add(_imageProviderForRef(currentRef));
+              if (preCacheCount <= 0) {
+                _imagePrecache.replace(const [], config, retain: retained);
+                return;
+              }
+              final aheadCount = math.min(preCacheCount, 3);
+              final decoded = <ReaderImageProvider>[];
               for (int i = anchor + 1; i <= anchor + aheadCount; i++) {
                 final ref = _imageRefAt(i);
                 if (ref != null) decoded.add(_imageProviderForRef(ref));
@@ -1265,21 +1295,6 @@ jobs:
               if (!mounted) return;
               _scheduleDecodedPrecache(current);
               for (int i = current + 1; i <= current + preCacheCount; i++) {""",
-          )
-
-          replace_once(
-              "lib/features/reader/continuous_view.dart",
-              "        filterQuality: FilterQuality.medium,",
-              "        filterQuality: FilterQuality.low,",
-          )
-
-          replace_once(
-              "lib/features/reader/continuous_view.dart",
-              """        if (notification is ScrollUpdateNotification &&
-                      (scale - 1).abs() < 0.05) {""",
-              """        if (notification is ScrollUpdateNotification &&
-                      !crossChapter &&
-                      (scale - 1).abs() < 0.05) {""",
           )
 
           replace_once(
@@ -1389,22 +1404,37 @@ jobs:
 
           replace_once(
               "lib/features/reader/continuous_scroll.dart",
+              """  void _captureLayoutAnchor(ScrollPosition? position) {
+              resetLayoutAnchor();
+              if (position == null) return;""",
+              """  void _captureLayoutAnchor(ScrollPosition? position) {
+              _layoutAnchor = null;
+              _layoutChanged = false;
+              if (position == null) return;""",
+          )
+
+          replace_once(
+              "lib/features/reader/continuous_scroll.dart",
               """  void syncPosition() {
               if (_disposed) return;
               final expected = {for (final item in items.value) item.index: item};""",
               """  void syncPosition() {
               if (_disposed) return;
               final currentItems = items.value;
-              if (!_anchorsDirty && identical(currentItems, _lastSyncedItems)) return;
+              if (!_anchorsDirty && identical(currentItems, _lastSyncedItems)) {
+                if (_layoutAnchor == null && hasClients) {
+                  _captureLayoutAnchor(position);
+                }
+                return;
+              }
               _anchorsDirty = false;
               _lastSyncedItems = currentItems;
               final expected = {for (final item in currentItems) item.index: item};""",
           )
 
-          # 10. scaffold.dart & reader_page.dart & status_polling.dart:
-          #     - 隐藏菜单时不查收藏数据库，本地漫画直接短路
-          #     - 阅读器内容与页码/状态栏加 RepaintBoundary 隔离重绘
-          #     - 电池轮询由 1 秒降至 20 秒（每分钟 Binder IPC 120 次 -> 6 次）
+          # 10. scaffold.dart & status_polling.dart:
+          #     - 阅读器内容与页码/状态栏加 RepaintBoundary 隔离重绘（保留双指/双击收藏状态正常绑定）
+          #     - 电池轮询由 1 秒降至 20 秒（首次读取失败自动下秒重试，不留空 20 秒）
           replace_once(
               "lib/features/reader/scaffold.dart",
               """              child: ExcludeFocus(
@@ -1415,20 +1445,6 @@ jobs:
                           excluding: _isOpen && TvNavigation.enabledOf(context),
                           child: RepaintBoundary(child: widget.child),
                         ),""",
-          )
-
-          replace_once(
-              "lib/features/reader/scaffold.dart",
-              """  Widget buildBottom() {
-              _favorites.bind(widget.createFavoriteQuery());
-              return _buildBottom();
-            }""",
-              """  Widget buildBottom() {
-              if (_isOpen) {
-                _favorites.bind(widget.createFavoriteQuery());
-              }
-              return _buildBottom();
-            }""",
           )
 
           replace_once(
@@ -1464,23 +1480,6 @@ jobs:
           )
 
           replace_once(
-              "lib/features/reader/reader_page.dart",
-              """    if (_sessionFrozen ||
-                  currentImages == null ||
-                  currentImages.isEmpty ||
-                  isOnChapterCommentsPage) {
-                return null;
-              }""",
-              """    if (_sessionFrozen ||
-                  currentImages == null ||
-                  currentImages.isEmpty ||
-                  currentImages.first.startsWith('file://') ||
-                  isOnChapterCommentsPage) {
-                return null;
-              }""",
-          )
-
-          replace_once(
               "lib/features/reader/status_polling.dart",
               """  int _generation = 0;
             String _time = '';""",
@@ -1508,7 +1507,7 @@ jobs:
             void _tick() {
               if (!_active || _closed) return;
               if (_updateClock()) _onChanged?.call();
-              if (_tickCount % 20 == 0) {
+              if (_tickCount % 20 == 0 || _battery == null) {
                 _sample();
               }
               _tickCount++;
@@ -1519,11 +1518,14 @@ jobs:
           # 三、全站封面缩略解码（降 8~16 倍内存）+ 缓存命中 Bug 修复
           # =====================================================================
 
-          # 11. local_comic_image.dart: 480px 缩略解码 + 内存缓存推断封面 + 禁用缺失封面 14 秒重试风暴 + 检查 cover 非空
+          # 11. local_comic_image.dart: 480px 缩略解码 + 内存缓存推断封面 + 禁用缺失封面 14 秒重试风暴 + 保护取消期真实异常
           replace_once(
               "lib/features/local_comics/local_comic_image.dart",
-              "import 'dart:async' show Future;",
-              "import 'dart:async' show Future;\nimport 'dart:collection';\nimport 'dart:ui' show TargetImageSize;",
+              """import 'package:venera_next/foundation/operation_failure.dart';
+          import 'dart:async' show Future;""",
+              """import 'dart:async' show Future;
+          import 'dart:collection';
+          import 'dart:ui' show TargetImageSize;""",
           )
 
           replace_once(
@@ -1591,38 +1593,46 @@ jobs:
             @override
             Future<Uint8List> load(chunkEvents, checkStop) async {
               checkStop();
-              if (comic.cover.trim().isNotEmpty) {
+              final dir = comicDirectory;
+              final dirPath = dir.path;
+              final candidateCover = coverFile;
+              if (candidateCover.path != dirPath) {
                 try {
-                  final data = await coverFile.readAsBytes();
-                  checkStop();
-                  if (data.isNotEmpty) return data;
+                  final data = await candidateCover.readAsBytes();
+                  if (data.isNotEmpty) {
+                    checkStop();
+                    return data;
+                  }
                 } on FileSystemException {
+                  if (!BaseImageProvider.canRetryAfterFailure(checkStop)) rethrow;
                   // Fall through to cached or inferred cover.
                 }
               }
               checkStop();
-              final cachedPath = _inferredCoverCache[comic.baseDir];
+              final cachedPath = _inferredCoverCache[dirPath];
               if (cachedPath != null) {
                 try {
                   final data = await File(cachedPath).readAsBytes();
-                  checkStop();
-                  if (data.isNotEmpty) return data;
+                  if (data.isNotEmpty) {
+                    checkStop();
+                    return data;
+                  }
                 } on FileSystemException {
-                  _inferredCoverCache.remove(comic.baseDir);
+                  _inferredCoverCache.remove(dirPath);
+                  if (!BaseImageProvider.canRetryAfterFailure(checkStop)) rethrow;
                 }
               }
               checkStop();
-              var dir = comicDirectory;
               final directoryExists = await dir.exists();
               checkStop();
               if (!directoryExists) {
-                throw FileSystemException("Error: Comic not found.", dir.path);
+                throw FileSystemException("Error: Comic not found.", dirPath);
               }
               final file = await _inferCover(dir, checkStop);
               if (file == null) {
-                throw FileSystemException("Error: Cover not found.", dir.path);
+                throw FileSystemException("Error: Cover not found.", dirPath);
               }
-              _rememberInferredCover(comic.baseDir, file.path);
+              _rememberInferredCover(dirPath, file.path);
               checkStop();
               var data = await file.readAsBytes();
               if (data.isEmpty) {
@@ -1694,7 +1704,7 @@ jobs:
             @override
             TargetImageSize targetSizeForImage(int width, int height) {
               final maxEdge = maxDecodeEdge;
-              if (maxEdge == null || width <= 0 || height <= 0) {
+              if (maxEdge == null || maxEdge <= 0 || width <= 0 || height <= 0) {
                 return super.targetSizeForImage(width, height);
               }
               if (width <= maxEdge && height <= maxEdge) {
@@ -1803,7 +1813,7 @@ jobs:
           # 四、列表流畅度 & UI 去卡顿（120Hz 滑动无掉帧）
           # =====================================================================
 
-          # 15. components/image.dart: 去掉无用的每包 setState + 内存缓存同步命中跳过 AnimatedSwitcher
+          # 15. components/image.dart: 去掉无用的每包 setState + 内存缓存同步命中 0 延迟切换（保持 Widget 树稳定不重建）
           replace_once(
               "lib/components/image.dart",
               """      _imageStreamListener = ImageStreamListener(
@@ -1817,22 +1827,35 @@ jobs:
 
           replace_once(
               "lib/components/image.dart",
+              """  void _handleImageChunk(ImageChunkEvent event) {
+              setState(() {
+                _loadingProgress = event;
+                _lastException = null;
+              });
+            }
+
+            void _replaceImage({required ImageInfo? info}) {""",
+              """  void _replaceImage({required ImageInfo? info}) {""",
+          )
+
+          replace_once(
+              "lib/components/image.dart",
               """    return AnimatedSwitcher(
                 duration: const Duration(milliseconds: 200),
                 reverseDuration: const Duration(milliseconds: 200),
                 child: result,
               );""",
-              """    if (_wasSynchronouslyLoaded && _imageInfo != null) {
-                return result;
-              }
+              """    final switchDuration = _wasSynchronouslyLoaded && _imageInfo != null
+                  ? Duration.zero
+                  : const Duration(milliseconds: 200);
               return AnimatedSwitcher(
-                duration: const Duration(milliseconds: 200),
-                reverseDuration: const Duration(milliseconds: 200),
+                duration: switchDuration,
+                reverseDuration: switchDuration,
                 child: result,
               );""",
           )
 
-          # 16. effects.dart & appbar.dart: blur<=0 直接短路 + Android 顶栏使用轻量 shadow 替代每帧 120Hz 实时高斯模糊
+          # 16. effects.dart & appbar.dart: blur<=0 保留圆角裁剪并短路模糊 + Android 顶栏使用轻量 shadow 替代每帧 120Hz 实时高斯模糊
           replace_once(
               "lib/components/effects.dart",
               """  @override
@@ -1840,7 +1863,11 @@ jobs:
               return ClipRRect(""",
               """  @override
             Widget build(BuildContext context) {
-              if (blur <= 0) return child;
+              if (blur <= 0) {
+                return borderRadius != null
+                    ? ClipRRect(borderRadius: borderRadius!, child: child)
+                    : child;
+              }
               return ClipRRect(""",
           )
 
@@ -1933,11 +1960,8 @@ jobs:
               }
             }
 
-            @override
-            void didChangeDependencies() {
-              super.didChangeDependencies();
+            void _bindPositions() {
               _unbindPositions();
-              if (_isInactive) return;
               context.visitAncestorElements((element) {
                 if (element is StatefulElement && element.state is ScrollableState) {
                   final position = (element.state as ScrollableState).position;
@@ -1945,6 +1969,16 @@ jobs:
                 }
                 return true;
               });
+            }
+
+            @override
+            void didChangeDependencies() {
+              super.didChangeDependencies();
+              if (_isInactive) {
+                _unbindPositions();
+                return;
+              }
+              _bindPositions();
               _schedule();
             }
 
@@ -1966,8 +2000,11 @@ jobs:
                 return;
               }
               if (!_observing) {
+                final state = WidgetsBinding.instance.lifecycleState;
+                _foreground = state == null || state == AppLifecycleState.resumed;
                 WidgetsBinding.instance.addObserver(this);
                 _observing = true;
+                _bindPositions();
               }
               _schedule();
             }""",
@@ -2002,7 +2039,7 @@ jobs:
               if (!_isInactive) _schedule();""",
           )
 
-          # 18. components/scroll.dart: 移动端跳过桌面鼠标滚轮包装层 + 列表 cacheExtent 提升至 600px
+          # 18. components/scroll.dart: 移动端跳过桌面鼠标滚轮监听但保留 ScrollState（确保图片收藏统计自动滚动正常）+ 列表 cacheExtent 提升至 600px
           replace_once(
               "lib/components/scroll.dart",
               """        return CustomScrollView(
@@ -2016,8 +2053,32 @@ jobs:
 
           replace_once(
               "lib/components/scroll.dart",
-              "    if (App.isMacOS) {",
-              "    if (App.isMacOS || App.isMobile) {",
+              """    if (App.isMacOS) {
+                return widget.builder(
+                  context,
+                  _controller,
+                  const BouncingScrollPhysics(),
+                );
+              }""",
+              """    if (App.isMacOS) {
+                return widget.builder(
+                  context,
+                  _controller,
+                  const BouncingScrollPhysics(),
+                );
+              }
+              if (App.isMobile) {
+                return ScrollState._(
+                  controller: _controller,
+                  onChildActive: _onChildActive,
+                  onChildInactive: _onChildInactive,
+                  child: widget.builder(
+                    context,
+                    _controller,
+                    const BouncingScrollPhysics(),
+                  ),
+                );
+              }""",
           )
 
           # 19. history_cache.dart: 修复 find() 未写入缓存的 Bug，上限 10 -> 256（消除滑书架时每帧同步查 SQLite）
@@ -2416,23 +2477,23 @@ jobs:
                 cachePath = directories.cache;
                 dataPath = directories.data;
               } else if (isAndroid) {
-                final results = await Future.wait<Object?>([
+                final (_, cacheDir, dataDir, extDir) = await (
                   _initVersion(),
                   getApplicationCacheDirectory(),
                   getApplicationSupportDirectory(),
                   getExternalStorageDirectory(),
-                ]);
-                cachePath = (results[1] as Directory).path;
-                dataPath = (results[2] as Directory).path;
-                externalStoragePath = (results[3] as Directory).path;
+                ).wait;
+                cachePath = cacheDir.path;
+                dataPath = dataDir.path;
+                externalStoragePath = extDir?.path;
               } else {
-                final results = await Future.wait<Object?>([
+                final (_, cacheDir, dataDir) = await (
                   _initVersion(),
                   getApplicationCacheDirectory(),
                   getApplicationSupportDirectory(),
-                ]);
-                cachePath = (results[1] as Directory).path;
-                dataPath = (results[2] as Directory).path;
+                ).wait;
+                cachePath = cacheDir.path;
+                dataPath = dataDir.path;
               }
               if (isWindows) {
                 await _migrateLegacyWindowsPath(cachePath);
@@ -2478,9 +2539,13 @@ jobs:
             }""",
               """  Future<void> _checkNoMedia() async {
               if (App.isAndroid) {
-                var file = File(FilePath.join(path, '.nomedia'));
-                if (!await file.exists()) {
-                  await file.create();
+                try {
+                  var file = File(FilePath.join(path, '.nomedia'));
+                  if (!await file.exists()) {
+                    await file.create();
+                  }
+                } catch (e, s) {
+                  Log.error("IO", "Failed to create .nomedia file: $e", s);
                 }
               }
             }""",
@@ -2553,7 +2618,8 @@ jobs:
               _checkNotDisposed();
               await _checkPathValidation(allowFallback: relocatedPath == null);
               _checkNotDisposed();
-              await _checkNoMedia();""",
+              await _checkNoMedia();
+              _checkNotDisposed();""",
           )
 
           # 23. Android 原生修复与优化：修复 MainActivity.kt 选目录漏 return 导致的整目录拷贝 Bug + 64KB 缓冲 + largeHeap
@@ -2662,14 +2728,20 @@ jobs:
                           abiFilters "armeabi-v7a", "arm64-v8a", "x86_64"
                       }
                       signingConfig signingConfigs.release
+                  }
+                  debug {
+                      ndk {
+                          abiFilters "armeabi-v7a", "arm64-v8a", "x86_64"
+                      }
+                      signingConfig signingConfigs.debug
                   }""",
               """        release {
                       minifyEnabled true
                       shrinkResources true
-                      ndk {
-                          abiFilters "arm64-v8a"
-                      }
                       signingConfig signingConfigs.release
+                  }
+                  debug {
+                      signingConfig signingConfigs.debug
                   }""",
           )
           EOF
@@ -2702,7 +2774,10 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            packages/rhttp/rust/target
+            build/rhttp/build/aarch64-linux-android
+            build/rhttp/build/armv7-linux-androideabi
+            build/rhttp/build/x86_64-linux-android
+            build/rhttp/build/release
           key: ${{ runner.os }}-cargo-${{ inputs.arm64_only }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-${{ inputs.arm64_only }}-
@@ -2715,7 +2790,7 @@ jobs:
         run: |
           if [ -n "$ANDROID_KEYSTORE" ] && [ -n "$ANDROID_KEY_PROPERTIES" ]; then
             echo "检测到已配置固定签名 Secrets，使用固定密钥签名（支持日后保留数据覆盖更新）..."
-            printf '%s' "$ANDROID_KEYSTORE" | base64 -d > android/keystore.jks
+            printf '%s' "$ANDROID_KEYSTORE" | tr -d ' \t\r\n' | base64 -d > android/keystore.jks
             printf '%s\n' "$ANDROID_KEY_PROPERTIES" > android/key.properties
           else
             echo "未配置固定签名 Secrets，自动生成免密钥临时 Release 签名证书..."
@@ -2767,7 +2842,7 @@ jobs:
       - name: 编译 Android Release APK
         run: |
           if [ "${{ inputs.arm64_only }}" = "true" ]; then
-            flutter build apk --release --flavor mobile --target-platform android-arm64
+            flutter build apk --release --flavor mobile --target-platform android-arm64 --split-per-abi
           else
             flutter build apk --release --flavor mobile
           fi
